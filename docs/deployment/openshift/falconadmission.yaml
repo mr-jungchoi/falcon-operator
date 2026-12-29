@@ -3,9 +3,10 @@ kind: FalconAdmission
 metadata:
   name: falcon-admission
 spec:
+  falconSecret:
+    enabled: true
+    secretName: falcon-credentials
   falcon_api:
-    client_id: PLEASE_FILL_IN
-    client_secret: PLEASE_FILL_IN
     cloud_region: autodiscover
   registry:
     type: openshift

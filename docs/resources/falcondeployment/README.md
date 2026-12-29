@@ -91,34 +91,56 @@ The additional configurations for each component are mapped to the Spec for each
 Each component chooses its image in the order described in the "Image selection order" section of its custom resource documentation. In disconnected or `oc mirror` environments, set the `image` in the CR spec to your mirrored sensor image. Falcon Image Analyzer is unique because it always requires Falcon API credentials and never uses the operator bundled image.
 
 #### Falcon Secret Settings
-| Spec                    | Description                                                                                    |
-|:------------------------|:-----------------------------------------------------------------------------------------------|
-| falconSecret.enabled    | Enable reading sensitive Falcon API and Falcon sensor values from k8s secret; Default: `false` |
-| falconSecret.namespace  | Required if `enabled: true`; k8s namespace with relevant k8s secret                            |
-| falconSecret.secretName | Required if `enabled: true`; name of k8s secret with sensitive Falcon API and sensor values    |
+| Spec                    | Description                                                                                                                              |
+|:------------------------|:-----------------------------------------------------------------------------------------------------------------------------------------|
+| falconSecret.enabled    | Read the Falcon credentials from a Secret that you create; Default: `false`                                                              |
+| falconSecret.secretName | Required if `enabled: true`; name of the Secret. It is looked up by this name in the `installNamespace` of **each** component it deploys |
+| falconSecret.namespace  | **Deprecated and ignored.** Each component reads the Secret from its own `installNamespace`.                                             |
 
-Falcon secret settings are used to read the following sensitive Falcon API and sensor values from an existing k8s secret on your cluster.
+A FalconDeployment creates a separate resource for each component, and each component's pods can only read a Secret in their own
+namespace. The FalconDeployment passes `falconSecret.secretName` to every component and **clears `falconSecret.namespace`**, so each
+component looks for the Secret in its own `installNamespace`.
 
 > [!IMPORTANT]
-> When Falcon Secret is enabled, ALL spec parameters in the list of [secret keys](#secret-keys) will be overwritten.
-> If a key/value does not exist in your k8s secret, the value will be overwritten as an empty string.
+> Create the namespace and a Secret with the same name in the `installNamespace` of **every** component you deploy, before you create the
+> FalconDeployment. The operator does not create or copy the Secret.
+
+| Component                    | `installNamespace` default |
+|:-----------------------------|:---------------------------|
+| `falconNodeSensor`           | `falcon-system`            |
+| `falconContainerSensor`      | `falcon-system`            |
+| `falconClusterGuard`         | `falcon-system`            |
+| `falconAdmission`            | `falcon-kac`               |
+| `falconImageAnalyzer`        | `falcon-iar`               |
+
+For example, a FalconDeployment that deploys the node sensor, the admission controller and the image analyzer needs the Secret in
+`falcon-system`, `falcon-kac` and `falcon-iar`:
+```bash
+for ns in falcon-system falcon-kac falcon-iar; do
+  kubectl create namespace $ns
+  kubectl create secret generic falcon-credentials -n $ns \
+    --from-literal=falcon-client-id=$FALCON_CLIENT_ID \
+    --from-literal=falcon-client-secret=$FALCON_CLIENT_SECRET
+done
+```
+
+If you create a namespace yourself, it, and your Secret in it, are kept when the FalconDeployment is deleted. A namespace that the
+operator creates is deleted with it.
 
 ##### Secret Keys
-| Secret Key                | Description                                |
-|:--------------------------|:-------------------------------------------|
-| falcon-client-id          | Replaces `falcon_api.client_id`            |
-| falcon-client-secret      | Replaces `falcon_api.client_secret`        |
-| falcon-cid                | Replaces `falcon_api.cid` and `falcon.cid` |
-| falcon-provisioning-token | Replaces `falcon.provisioning_token`       |
+| Secret Key                | Description                                                                                                  |
+|:--------------------------|:-------------------------------------------------------------------------------------------------------------|
+| falcon-client-id          | Falcon API client ID; required when the operator needs the Falcon API                                        |
+| falcon-client-secret      | Falcon API client secret; required together with `falcon-client-id`                                          |
+| falcon-cid                | (optional) CID override                                                                                      |
+| falcon-provisioning-token | (optional) Installation token for CIDs with restricted AID provisioning enabled; not used by the Image Analyzer |
 
-Example of creating k8s secret with sensitive Falcon values:
-```bash
-kubectl create secret generic falcon-secrets -n $FALCON_SECRET_NAMESPACE \
---from-literal=falcon-client-id=$FALCON_CLIENT_ID \
---from-literal=falcon-client-secret=$FALCON_CLIENT_SECRET \
---from-literal=falcon-cid=$FALCON_CID \
---from-literal=falcon-provisioning-token=$FALCON_PROVISIONING_TOKEN
-```
+##### Fields that are no longer supported
+`falcon_api.client_id`, `falcon_api.client_secret`, `falcon.provisioning_token` and `falconContainerSensor.injector.aitap.aidrCollectorApiToken`
+are no longer supported anywhere in a FalconDeployment, including its component sections. A FalconDeployment that still sets one stops
+reconciling, with the reason `UnsupportedField` in its status and a Warning event that names each field, and it does not change the
+resources it created. Remove the fields and create the Secret as described above; reconciling then resumes by itself. Running
+sensors keep running. See the page of each component for how credentials are rotated.
 
 ### Example Configurations
 
@@ -134,9 +156,10 @@ kind: FalconDeployment
 metadata:
   name: falcon-deployment
 spec:
+  falconSecret:
+    enabled: true
+    secretName: falcon-credentials
   falcon_api:
-    client_id: PLEASE_FILL_IN
-    client_secret: PLEASE_FILL_IN
     cloud_region: PLEASE_FILL_IN
   deployClusterGuard: true
   deployNodeSensor: false
@@ -159,9 +182,10 @@ kind: FalconDeployment
 metadata:
   name: falcon-deployment
 spec:
+  falconSecret:
+    enabled: true
+    secretName: falcon-credentials
   falcon_api:
-    client_id: PLEASE_FILL_IN
-    client_secret: PLEASE_FILL_IN
     cloud_region: PLEASE_FILL_IN
   deployAdmissionController: false
   deployNodeSensor: true
@@ -191,9 +215,10 @@ kind: FalconDeployment
 metadata:
   name: falcon-deployment
 spec:
+  falconSecret:
+    enabled: true
+    secretName: falcon-credentials
   falcon_api:
-    client_id: PLEASE_FILL_IN
-    client_secret: PLEASE_FILL_IN
     cloud_region: PLEASE_FILL_IN
   registry:
     type: acr

@@ -353,9 +353,10 @@ kind: FalconNodeSensor
 metadata:
   name: falcon-node-sensor
 spec:
+  falconSecret:
+    enabled: true
+    secretName: falcon-node-sensor-secret
   falcon_api:
-    client_id: <client_id>
-    client_secret: <client_secret>
     cloud_region: autodiscover
 node:
   image: private.registry/falcon-sensor:sha256:ef5b80182894bba37c23aeea2748683bde186914b28e193708e6919c2549d396
@@ -404,7 +405,21 @@ falcon-helm-falcon-node-sensor-slsmg   498m         223Mi
 The sensor resource limits are only enabled when `backend: bpf`, which is a requirement for GKE Autopilot.
 
 ### Falcon Secret Usage with GKE Autopilot
-When using the `falconSecret` configuration options with GKE Autopilot, `falconSecret.secretName` must be `"falcon-node-sensor-secret"`. Any other K8s secret name for the `falconSecret` option is disallowed.
+GKE Autopilot requires the Falcon credentials in a Secret that you create in the `installNamespace` of the FalconNodeSensor, before you
+create the resource. With GKE Autopilot, `falconSecret.secretName` must be `"falcon-node-sensor-secret"`. Any other K8s secret name for the `falconSecret` option is disallowed.
+
+```bash
+kubectl create namespace falcon-system
+kubectl create secret generic falcon-node-sensor-secret -n falcon-system \
+  --from-literal=falcon-client-id=$FALCON_CLIENT_ID \
+  --from-literal=falcon-client-secret=$FALCON_CLIENT_SECRET
+```
+
+> [!WARNING]
+> The sensor pods read the provisioning token from this Secret through a `secretKeyRef` environment variable, and the
+> pod template carries the annotation `falcon.crowdstrike.com/falcon-secret-version`. GKE checks Autopilot workloads against the
+> `WorkloadAllowlist` you selected. If a DaemonSet is denied with an allowlist mismatch after you upgrade the operator, deploy it
+> against the allowlist version that matches (see the troubleshooting section) and contact CrowdStrike support with the denial message.
 
 ### Enabling GKE Autopilot
 
@@ -452,12 +467,11 @@ To enable GKE Autopilot and deploy the sensor running in user mode, configure th
       value: amd64
 ```
 
-6. If using an existing K8s secret for sensitive Falcon data, make sure your secret name is `falcon-node-sensor-secret`.
+6. Create the Falcon credentials Secret in the install namespace, named `falcon-node-sensor-secret`, and reference it. `falconSecret.namespace` is not needed: the Secret is always read from `installNamespace`.
 
 ```yaml
 falconSecret:
   enabled: true
-  namespace: <falcon-secret-namespace>
   secretName: falcon-node-sensor-secret
 ```
 
@@ -480,7 +494,6 @@ node:
 
 falconSecret:
   enabled: true
-  namespace: falcon-system
   secretName: falcon-node-sensor-secret
 ```
 
