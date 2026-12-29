@@ -16,11 +16,11 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/events"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -382,7 +382,7 @@ var _ = Describe("FalconAdmission controller", func() {
 			Expect(err).To(Not(HaveOccurred()))
 		})
 
-		Context("with a deprecation event recorder", func() {
+		Context("with falconSecret and an event recorder", func() {
 			const clientSecret = "inline-client-secret-value"
 			const provisioningToken = "0123abcd"
 
@@ -401,24 +401,7 @@ var _ = Describe("FalconAdmission controller", func() {
 				reconciler = &FalconAdmissionReconciler{Client: k8sClient, Reader: k8sReader, Scheme: k8sClient.Scheme(), Recorder: recorder}
 			})
 
-			It("warns once about the inline credentials without leaking their values", func() {
-				falconAdmission.Spec.FalconAPI = &falconv1alpha1.FalconAPI{ClientId: "inline-client-id", ClientSecret: clientSecret}
-				falconAdmission.Spec.Falcon.PToken = provisioningToken
-				Expect(k8sClient.Create(ctx, falconAdmission)).To(Succeed())
-
-				reconcileAdmission(3)
-
-				Expect(recorder.Events).To(HaveLen(1))
-				event := <-recorder.Events
-				Expect(event).To(ContainSubstring("Warning DeprecatedInlineValue"))
-				Expect(event).To(ContainSubstring("spec.falcon_api.client_secret"))
-				Expect(event).To(ContainSubstring("spec.falcon.provisioning_token"))
-				Expect(event).To(ContainSubstring("falconSecret"))
-				Expect(event).NotTo(ContainSubstring(clientSecret))
-				Expect(event).NotTo(ContainSubstring(provisioningToken))
-			})
-
-			It("does not warn when the credentials come from falconSecret", func() {
+			It("does not report a resource whose credentials come from falconSecret", func() {
 				const secretName = "falcon-credentials"
 				Expect(k8sClient.Create(ctx, &corev1.Secret{
 					ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: namespaceName},
@@ -435,33 +418,20 @@ var _ = Describe("FalconAdmission controller", func() {
 
 				reconcileAdmission(3)
 
-				By("Checking the Secret values were injected, so the warning had the chance to fire on them")
+				By("Checking the Secret values were injected, so a check after the injection would have fired on them")
 				sensitive := &corev1.Secret{}
 				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: configMapName + "-secret", Namespace: namespaceName}, sensitive)).To(Succeed())
 				Expect(string(sensitive.Data["FALCONCTL_OPT_PROVISIONING_TOKEN"])).To(Equal(provisioningToken))
 				Expect(recorder.Events).To(BeEmpty())
-			})
-
-			It("does not warn when the FalconAdmission is owned by a FalconDeployment", func() {
-				falconAdmission.Spec.Falcon.PToken = provisioningToken
-				falconAdmission.OwnerReferences = []metav1.OwnerReference{{
-					APIVersion:         falconv1alpha1.GroupVersion.String(),
-					Kind:               "FalconDeployment",
-					Name:               "deployment",
-					UID:                "5b0b6b43-0b0f-4f4e-9d2c-2f3d4b6f6a11",
-					Controller:         ptr.To(true),
-					BlockOwnerDeletion: ptr.To(true),
-				}}
-				Expect(k8sClient.Create(ctx, falconAdmission)).To(Succeed())
-
-				reconcileAdmission(3)
-
-				Expect(recorder.Events).To(BeEmpty())
+				stored := &falconv1alpha1.FalconAdmission{}
+				Expect(k8sReader.Get(ctx, admissionNamespacedName, stored)).To(Succeed())
+				Expect(meta.FindStatusCondition(stored.Status.Conditions, falconv1alpha1.ConditionFailed)).To(BeNil())
 			})
 		})
 
 		Context("with a provisioning token", func() {
 			const provisioningToken = "0123abcd"
+			const tokenSecretName = "falcon-token-credentials"
 			const tokenKey = "FALCONCTL_OPT_PROVISIONING_TOKEN"
 
 			var reconciler *FalconAdmissionReconciler
@@ -516,7 +486,15 @@ var _ = Describe("FalconAdmission controller", func() {
 
 			BeforeEach(func() {
 				reconciler = &FalconAdmissionReconciler{Client: k8sClient, Reader: k8sReader, Scheme: k8sClient.Scheme()}
-				falconAdmission.Spec.Falcon.PToken = provisioningToken
+				Expect(k8sClient.Create(ctx, &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: tokenSecretName, Namespace: namespaceName},
+					Type:       corev1.SecretTypeOpaque,
+					StringData: map[string]string{
+						"falcon-cid":                falconCID,
+						"falcon-provisioning-token": provisioningToken,
+					},
+				})).To(Succeed())
+				falconAdmission.Spec.FalconSecret = falconv1alpha1.FalconSecret{Enabled: true, Namespace: namespaceName, SecretName: tokenSecretName}
 				Expect(k8sClient.Create(ctx, falconAdmission)).To(Succeed())
 				reconcileAdmission()
 			})
@@ -599,11 +577,11 @@ var _ = Describe("FalconAdmission controller", func() {
 				reconcileAdmission()
 				Expect(getDeployment().Spec.Template.Annotations[k8sutils.SensitiveVersionAnnotation]).To(Equal(before))
 
-				By("Changing only the provisioning token")
-				cr := &falconv1alpha1.FalconAdmission{}
-				Expect(k8sClient.Get(ctx, admissionNamespacedName, cr)).To(Succeed())
-				cr.Spec.Falcon.PToken = "4567cdef"
-				Expect(k8sClient.Update(ctx, cr)).To(Succeed())
+				By("Changing only the provisioning token in the falconSecret Secret")
+				source := &corev1.Secret{}
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: tokenSecretName, Namespace: namespaceName}, source)).To(Succeed())
+				source.Data["falcon-provisioning-token"] = []byte("4567cdef")
+				Expect(k8sClient.Update(ctx, source)).To(Succeed())
 				reconcileAdmission()
 
 				secret, err := getSecret()
@@ -620,10 +598,10 @@ var _ = Describe("FalconAdmission controller", func() {
 				before := getDeployment().Spec.Template.Annotations[k8sutils.SensitiveVersionAnnotation]
 
 				By("Changing the token while no pod is Ready, which requeues before the restart check")
-				cr := &falconv1alpha1.FalconAdmission{}
-				Expect(k8sClient.Get(ctx, admissionNamespacedName, cr)).To(Succeed())
-				cr.Spec.Falcon.PToken = "4567cdef"
-				Expect(k8sClient.Update(ctx, cr)).To(Succeed())
+				source := &corev1.Secret{}
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: tokenSecretName, Namespace: namespaceName}, source)).To(Succeed())
+				source.Data["falcon-provisioning-token"] = []byte("4567cdef")
+				Expect(k8sClient.Update(ctx, source)).To(Succeed())
 				reconcileAdmission()
 
 				By("Reconciling once a pod is Ready, when the Secret is already up to date")

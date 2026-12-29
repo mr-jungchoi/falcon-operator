@@ -1,14 +1,19 @@
 package common
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
 	falconv1alpha1 "github.com/crowdstrike/falcon-operator/api/falcon/v1alpha1"
+	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 const (
@@ -81,116 +86,174 @@ func TestAITapInlineSecretFields(t *testing.T) {
 	}
 }
 
-func TestDeprecationWarner_WarnsOnceNamingFieldsWithoutValues(t *testing.T) {
+func report(r *DeprecationReporter, rec events.EventRecorder, obj client.Object, fields []string) *DeprecatedFieldsError {
+	return r.Report(logr.Discard(), rec, obj, fields)
+}
+
+func TestDeprecationReporter_ReturnsErrorNamingFieldsWithoutValues(t *testing.T) {
 	rec := events.NewFakeRecorder(10)
-	var w DeprecationWarner
+	var r DeprecationReporter
 	obj := deprecationTestSensor(1)
 	fields := InlineSecretFields(&falconv1alpha1.FalconAPI{ClientId: "id", ClientSecret: testClientSecret}, &falconv1alpha1.FalconSensor{PToken: testToken})
 
-	w.Warn(rec, obj, fields)
+	err := report(&r, rec, obj, fields)
 
+	if err == nil {
+		t.Fatal("Report() = nil, want an error for an object with inline values")
+	}
+	want := "spec.falcon_api.client_id, spec.falcon_api.client_secret, spec.falcon.provisioning_token are no longer supported; use falconSecret instead. Remove the fields to resume reconciliation."
+	if err.Error() != want || err.Message != want {
+		t.Errorf("error = %q, Message = %q, want %q", err.Error(), err.Message, want)
+	}
+	for _, value := range []string{testClientSecret, testToken} {
+		if strings.Contains(err.Error(), value) {
+			t.Errorf("error %q contains the value %q", err.Error(), value)
+		}
+	}
 	got := drain(rec)
 	if len(got) != 1 {
 		t.Fatalf("got %d events, want exactly 1: %v", len(got), got)
 	}
-	for _, want := range []string{"Warning", DeprecatedInlineValueReason, "spec.falcon_api.client_secret", "spec.falcon.provisioning_token", "falconSecret"} {
-		if !strings.Contains(got[0], want) {
-			t.Errorf("event %q does not contain %q", got[0], want)
-		}
-	}
-	if want := "will be deprecated in the next release; use falconSecret instead"; !strings.Contains(got[0], want) {
-		t.Errorf("event %q does not contain %q", got[0], want)
-	}
-	for _, leaked := range []string{testClientSecret, testToken} {
-		if strings.Contains(got[0], leaked) {
-			t.Errorf("event %q leaks secret value %q", got[0], leaked)
-		}
-	}
-	if strings.Contains(got[0], "useExistingSecret") {
-		t.Errorf("event %q advises useExistingSecret but no AI-DR token is set", got[0])
+	if want := "Warning DeprecatedFieldSet " + want; got[0] != want {
+		t.Errorf("event = %q, want %q", got[0], want)
 	}
 }
 
-func TestDeprecationWarner_AIDRTokenAdvisesUseExistingSecret(t *testing.T) {
-	rec := events.NewFakeRecorder(10)
-	var w DeprecationWarner
+func TestDeprecationReporter_SingleFieldUsesSingularWording(t *testing.T) {
+	var r DeprecationReporter
 
-	w.Warn(rec, deprecationTestSensor(1), []string{"spec.injector.aitap.aidrCollectorApiToken"})
+	err := report(&r, nil, deprecationTestSensor(1), []string{"spec.falcon_api.client_secret"})
 
-	got := drain(rec)
-	if len(got) != 1 {
-		t.Fatalf("got %d events, want 1: %v", len(got), got)
-	}
-	for _, want := range []string{"spec.injector.aitap.aidrCollectorApiToken", "useExistingSecret"} {
-		if !strings.Contains(got[0], want) {
-			t.Errorf("event %q does not contain %q", got[0], want)
-		}
-	}
-	if strings.Contains(got[0], "falconSecret") {
-		t.Errorf("event %q advises falconSecret for the AI-DR token", got[0])
+	want := "spec.falcon_api.client_secret is no longer supported; use falconSecret instead. Remove the field to resume reconciliation."
+	if err == nil || err.Message != want {
+		t.Errorf("Report() = %v, want message %q", err, want)
 	}
 }
 
-func TestDeprecationWarner_NoFieldsNoEvent(t *testing.T) {
+func TestDeprecationReporter_AIDRTokenAdvisesUseExistingSecret(t *testing.T) {
 	rec := events.NewFakeRecorder(10)
-	var w DeprecationWarner
+	var r DeprecationReporter
 
-	w.Warn(rec, deprecationTestSensor(1), nil)
+	err := report(&r, rec, deprecationTestSensor(1), []string{"spec.injector.aitap.aidrCollectorApiToken"})
 
+	want := "spec.injector.aitap.aidrCollectorApiToken is no longer supported; use aitap.useExistingSecret with aitap.aidrSecretName instead. Remove the field to resume reconciliation."
+	if err == nil || err.Message != want {
+		t.Fatalf("Report() = %v, want message %q", err, want)
+	}
+	if strings.Contains(err.Message, "use falconSecret") {
+		t.Errorf("message %q advises falconSecret for the AI-DR token", err.Message)
+	}
+}
+
+func TestDeprecationReporter_MixedFieldsAdviseBothReplacements(t *testing.T) {
+	var r DeprecationReporter
+
+	err := report(&r, nil, deprecationTestSensor(1), []string{"spec.falcon_api.client_id", "spec.injector.aitap.aidrCollectorApiToken"})
+
+	if err == nil || !strings.Contains(err.Message, "use falconSecret and aitap.useExistingSecret with aitap.aidrSecretName instead") {
+		t.Errorf("Report() = %v, want both replacements advised", err)
+	}
+}
+
+func TestDeprecationReporter_NoFieldsNoErrorNoEvent(t *testing.T) {
+	rec := events.NewFakeRecorder(10)
+	var r DeprecationReporter
+
+	if err := report(&r, rec, deprecationTestSensor(1), nil); err != nil {
+		t.Errorf("Report() = %v for an object without inline values, want nil", err)
+	}
 	if got := drain(rec); len(got) != 0 {
-		t.Errorf("got events %v for an object without inline secrets, want none", got)
+		t.Errorf("got events %v for an object without inline values, want none", got)
 	}
 }
 
-func TestDeprecationWarner_SameGenerationWarnsOnce(t *testing.T) {
+func TestDeprecationReporter_EveryReportReturnsErrorButEventOncePerGeneration(t *testing.T) {
 	rec := events.NewFakeRecorder(10)
-	var w DeprecationWarner
+	var r DeprecationReporter
 	fields := []string{"spec.falcon_api.client_secret"}
 
-	w.Warn(rec, deprecationTestSensor(3), fields)
-	w.Warn(rec, deprecationTestSensor(3), fields)
+	for i := range 3 {
+		if err := report(&r, rec, deprecationTestSensor(3), fields); err == nil {
+			t.Errorf("report %d: Report() = nil, want an error on every reconcile", i)
+		}
+	}
 
 	if got := drain(rec); len(got) != 1 {
-		t.Errorf("got %d events for two reconciles of the same generation, want 1: %v", len(got), got)
+		t.Errorf("got %d events for three reconciles of the same generation, want 1: %v", len(got), got)
 	}
 }
 
-func TestDeprecationWarner_NewGenerationWarnsAgain(t *testing.T) {
+func TestDeprecationReporter_NewGenerationEmitsAgain(t *testing.T) {
 	rec := events.NewFakeRecorder(10)
-	var w DeprecationWarner
+	var r DeprecationReporter
 	fields := []string{"spec.falcon_api.client_secret"}
 
-	w.Warn(rec, deprecationTestSensor(3), fields)
-	w.Warn(rec, deprecationTestSensor(4), fields)
+	report(&r, rec, deprecationTestSensor(3), fields)
+	report(&r, rec, deprecationTestSensor(4), fields)
 
 	if got := drain(rec); len(got) != 2 {
 		t.Errorf("got %d events across two generations, want 2: %v", len(got), got)
 	}
 }
 
-func TestDeprecationWarner_TracksObjectsByUID(t *testing.T) {
+func TestDeprecationReporter_TracksObjectsByUID(t *testing.T) {
 	rec := events.NewFakeRecorder(10)
-	var w DeprecationWarner
+	var r DeprecationReporter
 	fields := []string{"spec.falcon_api.client_secret"}
 	other := deprecationTestSensor(1)
 	other.UID = "uid-2"
 
-	w.Warn(rec, deprecationTestSensor(1), fields)
-	w.Warn(rec, other, fields)
+	report(&r, rec, deprecationTestSensor(1), fields)
+	report(&r, rec, other, fields)
 
 	if got := drain(rec); len(got) != 2 {
 		t.Errorf("got %d events for two distinct objects at the same generation, want 2: %v", len(got), got)
 	}
 }
 
-func TestDeprecationWarner_NilRecorderDoesNotPanic(t *testing.T) {
-	var w DeprecationWarner
-	w.Warn(nil, deprecationTestSensor(1), []string{"spec.falcon_api.client_secret"})
+func TestDeprecationReporter_NilRecorderStillReturnsError(t *testing.T) {
+	var r DeprecationReporter
+	if err := report(&r, nil, deprecationTestSensor(1), []string{"spec.falcon_api.client_secret"}); err == nil {
+		t.Error("Report() = nil with a nil recorder, want the error")
+	}
 }
 
-func TestDeprecationWarner_SkipsObjectsControlledByFalconDeployment(t *testing.T) {
+func TestDeprecationReporter_LogsOncePerGeneration(t *testing.T) {
+	var lines []string
+	log := funcr.New(func(prefix, args string) { lines = append(lines, args) }, funcr.Options{})
+	var r DeprecationReporter
+	fields := []string{"spec.falcon_api.client_secret"}
+
+	r.Report(log, nil, deprecationTestSensor(1), fields)
+	r.Report(log, nil, deprecationTestSensor(1), fields)
+	r.Report(log, nil, deprecationTestSensor(2), fields)
+
+	if len(lines) != 2 {
+		t.Fatalf("got %d log lines for two generations, want 2: %v", len(lines), lines)
+	}
+	if !strings.Contains(lines[0], "no longer supported") || !strings.Contains(lines[0], "spec.falcon_api.client_secret") {
+		t.Errorf("log line %q does not name the field", lines[0])
+	}
+}
+
+func TestDeprecationReporter_IgnoresObjectsBeingDeleted(t *testing.T) {
 	rec := events.NewFakeRecorder(10)
-	var w DeprecationWarner
+	var r DeprecationReporter
+	obj := deprecationTestSensor(1)
+	now := metav1.Now()
+	obj.DeletionTimestamp = &now
+
+	if err := report(&r, rec, obj, []string{"spec.falcon_api.client_secret"}); err != nil {
+		t.Errorf("Report() = %v for an object being deleted, want nil so deletion proceeds", err)
+	}
+	if got := drain(rec); len(got) != 0 {
+		t.Errorf("got events %v for an object being deleted, want none", got)
+	}
+}
+
+func TestDeprecationReporter_SkipsObjectsControlledByFalconDeployment(t *testing.T) {
+	rec := events.NewFakeRecorder(10)
+	var r DeprecationReporter
 	obj := deprecationTestSensor(1)
 	obj.OwnerReferences = []metav1.OwnerReference{{
 		APIVersion: falconv1alpha1.GroupVersion.String(),
@@ -200,16 +263,16 @@ func TestDeprecationWarner_SkipsObjectsControlledByFalconDeployment(t *testing.T
 		Controller: ptr.To(true),
 	}}
 
-	w.Warn(rec, obj, []string{"spec.falcon_api.client_secret"})
-
+	if err := report(&r, rec, obj, []string{"spec.falcon_api.client_secret"}); err != nil {
+		t.Errorf("Report() = %v for a FalconDeployment-owned object, want nil", err)
+	}
 	if got := drain(rec); len(got) != 0 {
 		t.Errorf("got events %v for a FalconDeployment-owned object, want none", got)
 	}
 }
 
-func TestDeprecationWarner_WarnsWhenControlledBySomethingElse(t *testing.T) {
-	rec := events.NewFakeRecorder(10)
-	var w DeprecationWarner
+func TestDeprecationReporter_ReportsWhenControlledBySomethingElse(t *testing.T) {
+	var r DeprecationReporter
 	obj := deprecationTestSensor(1)
 	obj.OwnerReferences = []metav1.OwnerReference{{
 		APIVersion: "example.com/v1",
@@ -219,10 +282,21 @@ func TestDeprecationWarner_WarnsWhenControlledBySomethingElse(t *testing.T) {
 		Controller: ptr.To(true),
 	}}
 
-	w.Warn(rec, obj, []string{"spec.falcon_api.client_secret"})
+	if err := report(&r, nil, obj, []string{"spec.falcon_api.client_secret"}); err == nil {
+		t.Error("Report() = nil for an object controlled by a foreign FalconDeployment kind, want an error")
+	}
+}
 
-	if got := drain(rec); len(got) != 1 {
-		t.Errorf("got %d events for an object controlled by a foreign FalconDeployment kind, want 1: %v", len(got), got)
+func TestDeprecatedFieldsError_IsTerminal(t *testing.T) {
+	var r DeprecationReporter
+	err := report(&r, nil, deprecationTestSensor(1), []string{"spec.falcon_api.client_secret"})
+
+	if !errors.Is(reconcile.TerminalError(err), reconcile.TerminalError(nil)) {
+		t.Error("a terminal error wrapping the report must be recognised as terminal")
+	}
+	var target *DeprecatedFieldsError
+	if !errors.As(reconcile.TerminalError(err), &target) || len(target.Fields) != 1 {
+		t.Errorf("the report cannot be recovered from the terminal error: %v", target)
 	}
 }
 
@@ -271,17 +345,4 @@ func TestFalconDeploymentInlineSecretFields(t *testing.T) {
 			}
 		}
 	})
-}
-
-func TestDeprecationWarner_FalconDeploymentAITapPathAdvisesUseExistingSecret(t *testing.T) {
-	rec := events.NewFakeRecorder(10)
-	fd := &falconv1alpha1.FalconDeployment{ObjectMeta: metav1.ObjectMeta{Name: "fd", UID: "fd-uid", Generation: 1}}
-
-	var w DeprecationWarner
-	w.Warn(rec, fd, []string{"spec.falconContainerSensor.injector.aitap.aidrCollectorApiToken"})
-
-	got := drain(rec)
-	if len(got) != 1 || !strings.Contains(got[0], "aitap.useExistingSecret") || strings.Contains(got[0], "use falconSecret") {
-		t.Errorf("events = %v, want one advising aitap.useExistingSecret only", got)
-	}
 }

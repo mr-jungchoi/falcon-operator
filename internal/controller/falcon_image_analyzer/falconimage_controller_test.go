@@ -2,10 +2,12 @@ package falcon
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"time"
 
 	falconv1alpha1 "github.com/crowdstrike/falcon-operator/api/falcon/v1alpha1"
+	"github.com/crowdstrike/falcon-operator/internal/crdtest"
 	"github.com/crowdstrike/falcon-operator/pkg/common"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -13,6 +15,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -307,7 +310,7 @@ var _ = Describe("FalconImageAnalyzer controller", func() {
 			Expect(err).To(Not(HaveOccurred()))
 		})
 
-		Context("with a deprecation event recorder", func() {
+		Context("with fields that are no longer supported", func() {
 			const clientSecret = "inline-client-secret-value"
 
 			var reconciler *FalconImageAnalyzerReconciler
@@ -337,22 +340,75 @@ var _ = Describe("FalconImageAnalyzer controller", func() {
 				reconciler = &FalconImageAnalyzerReconciler{Client: k8sClient, Reader: k8sReader, Scheme: k8sClient.Scheme(), Recorder: recorder}
 			})
 
-			It("warns once about the inline credentials without leaking their values", func() {
+			// A resource that sets these fields cannot be created through the API server any more, so seed one the way an
+			// earlier release stored it.
+			It("stops with a terminal error, a Failed condition and a Warning event, and creates no workload", func() {
+				const want = "spec.falcon_api.client_id, spec.falcon_api.client_secret are no longer supported; use falconSecret instead. Remove the fields to resume reconciliation."
 				analyzer := newAnalyzer(&falconv1alpha1.FalconAPI{CID: &falconCID, CloudRegion: "autodiscover", ClientId: "inline-client-id", ClientSecret: clientSecret})
-				Expect(k8sClient.Create(ctx, analyzer)).To(Succeed())
+				Expect(crdtest.Seed(ctx, k8sClient, analyzer)).To(Succeed())
+
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: imageAnalyzerNamespacedName})
+
+				Expect(err).To(HaveOccurred())
+				Expect(stderrors.Is(err, reconcile.TerminalError(nil))).To(BeTrue(), "the error must be terminal so it is not retried with backoff: %v", err)
+				Expect(err.Error()).To(ContainSubstring(want))
+				Expect(err.Error()).NotTo(ContainSubstring(clientSecret))
+
+				stored := &falconv1alpha1.FalconImageAnalyzer{}
+				Expect(k8sReader.Get(ctx, imageAnalyzerNamespacedName, stored)).To(Succeed())
+				cond := meta.FindStatusCondition(stored.Status.Conditions, falconv1alpha1.ConditionFailed)
+				Expect(cond).NotTo(BeNil())
+				Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+				Expect(cond.Reason).To(Equal(falconv1alpha1.ReasonDeprecatedField))
+				Expect(cond.Message).To(Equal(want))
+
+				Expect(recorder.Events).To(HaveLen(1))
+				Expect(<-recorder.Events).To(Equal("Warning DeprecatedFieldSet " + want))
+
+				By("Leaving the cluster untouched")
+				deployments := &appsv1.DeploymentList{}
+				Expect(k8sReader.List(ctx, deployments, client.InNamespace(testNamespace.Name))).To(Succeed())
+				Expect(deployments.Items).To(BeEmpty())
+				configMaps := &corev1.ConfigMapList{}
+				Expect(k8sReader.List(ctx, configMaps, client.InNamespace(testNamespace.Name))).To(Succeed())
+				Expect(configMaps.Items).To(BeEmpty())
+			})
+
+			It("keeps returning the error, but emits the event once per generation", func() {
+				analyzer := newAnalyzer(&falconv1alpha1.FalconAPI{CID: &falconCID, CloudRegion: "autodiscover", ClientSecret: clientSecret})
+				Expect(crdtest.Seed(ctx, k8sClient, analyzer)).To(Succeed())
+
+				for range 3 {
+					_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: imageAnalyzerNamespacedName})
+					Expect(stderrors.Is(err, reconcile.TerminalError(nil))).To(BeTrue())
+				}
+
+				Expect(recorder.Events).To(HaveLen(1))
+			})
+
+			It("reconciles normally once the fields are removed, and clears the condition", func() {
+				analyzer := newAnalyzer(&falconv1alpha1.FalconAPI{CID: &falconCID, CloudRegion: "autodiscover", ClientSecret: clientSecret})
+				Expect(crdtest.Seed(ctx, k8sClient, analyzer)).To(Succeed())
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: imageAnalyzerNamespacedName})
+				Expect(err).To(HaveOccurred())
+
+				By("Removing the field")
+				cr := &falconv1alpha1.FalconImageAnalyzer{}
+				Expect(k8sClient.Get(ctx, imageAnalyzerNamespacedName, cr)).To(Succeed())
+				cr.Spec.FalconAPI.ClientSecret = ""
+				Expect(k8sClient.Update(ctx, cr)).To(Succeed())
 
 				reconcileAnalyzer(2)
 
-				Expect(recorder.Events).To(HaveLen(1))
-				event := <-recorder.Events
-				Expect(event).To(ContainSubstring("Warning DeprecatedInlineValue"))
-				Expect(event).To(ContainSubstring("spec.falcon_api.client_id"))
-				Expect(event).To(ContainSubstring("spec.falcon_api.client_secret"))
-				Expect(event).To(ContainSubstring("falconSecret"))
-				Expect(event).NotTo(ContainSubstring(clientSecret))
+				stored := &falconv1alpha1.FalconImageAnalyzer{}
+				Expect(k8sReader.Get(ctx, imageAnalyzerNamespacedName, stored)).To(Succeed())
+				for _, c := range stored.Status.Conditions {
+					Expect(c.Reason).NotTo(Equal(falconv1alpha1.ReasonDeprecatedField), "the condition %s must not outlive the field", c.Type)
+				}
+				Expect(meta.IsStatusConditionTrue(stored.Status.Conditions, falconv1alpha1.ConditionSuccess)).To(BeTrue(), "the reconcile must have gone on to completion")
 			})
 
-			It("does not warn when the credentials come from falconSecret", func() {
+			It("does not report a resource whose credentials come from falconSecret", func() {
 				const secretName = "falcon-credentials"
 				Expect(k8sClient.Create(ctx, &corev1.Secret{
 					ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: testNamespace.Name},
@@ -369,14 +425,19 @@ var _ = Describe("FalconImageAnalyzer controller", func() {
 
 				reconcileAnalyzer(2)
 
-				By("Checking the Secret values were injected, so the warning had the chance to fire on them")
+				By("Checking the Secret values were injected, so a check after the injection would have fired on them")
 				sensitive := &corev1.Secret{}
 				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: ImageAnalyzerName + "-config-secret", Namespace: testNamespace.Name}, sensitive)).To(Succeed())
 				Expect(string(sensitive.Data["AGENT_CLIENT_SECRET"])).To(Equal(clientSecret))
 				Expect(recorder.Events).To(BeEmpty())
+				stored := &falconv1alpha1.FalconImageAnalyzer{}
+				Expect(k8sReader.Get(ctx, imageAnalyzerNamespacedName, stored)).To(Succeed())
+				for _, c := range stored.Status.Conditions {
+					Expect(c.Reason).NotTo(Equal(falconv1alpha1.ReasonDeprecatedField))
+				}
 			})
 
-			It("does not warn when the FalconImageAnalyzer is owned by a FalconDeployment", func() {
+			It("does not report a FalconImageAnalyzer that is owned by a FalconDeployment", func() {
 				analyzer := newAnalyzer(&falconv1alpha1.FalconAPI{CID: &falconCID, CloudRegion: "autodiscover", ClientId: "inline-client-id", ClientSecret: clientSecret})
 				analyzer.OwnerReferences = []metav1.OwnerReference{{
 					APIVersion:         falconv1alpha1.GroupVersion.String(),
@@ -386,7 +447,7 @@ var _ = Describe("FalconImageAnalyzer controller", func() {
 					Controller:         ptr.To(true),
 					BlockOwnerDeletion: ptr.To(true),
 				}}
-				Expect(k8sClient.Create(ctx, analyzer)).To(Succeed())
+				Expect(crdtest.Seed(ctx, k8sClient, analyzer)).To(Succeed())
 
 				reconcileAnalyzer(2)
 
@@ -411,9 +472,7 @@ var _ = Describe("FalconImageAnalyzer controller", func() {
 				Spec: falconv1alpha1.FalconImageAnalyzerSpec{
 					InstallNamespace: imageAnalyzerNamespacedName.Namespace,
 					FalconAPI: &falconv1alpha1.FalconAPI{
-						ClientId:     "test-client-id",
-						ClientSecret: "test-client-secret",
-						CloudRegion:  "us-1",
+						CloudRegion: "us-1",
 					},
 					Registry: falconv1alpha1.RegistrySpec{
 						Type: "crowdstrike",
@@ -471,9 +530,7 @@ var _ = Describe("FalconImageAnalyzer controller", func() {
 				Spec: falconv1alpha1.FalconImageAnalyzerSpec{
 					InstallNamespace: imageAnalyzerNamespacedName.Namespace,
 					FalconAPI: &falconv1alpha1.FalconAPI{
-						ClientId:     "test-client-id",
-						ClientSecret: "test-client-secret",
-						CloudRegion:  "us-1",
+						CloudRegion: "us-1",
 					},
 					Registry: falconv1alpha1.RegistrySpec{
 						Type: "crowdstrike",
@@ -544,9 +601,7 @@ var _ = Describe("FalconImageAnalyzer controller", func() {
 				Spec: falconv1alpha1.FalconImageAnalyzerSpec{
 					InstallNamespace: imageAnalyzerNamespacedName.Namespace,
 					FalconAPI: &falconv1alpha1.FalconAPI{
-						ClientId:     "test-client-id",
-						ClientSecret: "test-client-secret",
-						CloudRegion:  "us-1",
+						CloudRegion: "us-1",
 					},
 					Registry: falconv1alpha1.RegistrySpec{
 						Type: "crowdstrike",
@@ -632,9 +687,7 @@ var _ = Describe("FalconImageAnalyzer controller", func() {
 				Spec: falconv1alpha1.FalconImageAnalyzerSpec{
 					InstallNamespace: imageAnalyzerNamespacedName.Namespace,
 					FalconAPI: &falconv1alpha1.FalconAPI{
-						ClientId:     "test-client-id",
-						ClientSecret: "test-client-secret",
-						CloudRegion:  "us-1",
+						CloudRegion: "us-1",
 					},
 					Registry: falconv1alpha1.RegistrySpec{
 						Type: "crowdstrike",
@@ -690,9 +743,7 @@ var _ = Describe("FalconImageAnalyzer controller", func() {
 				Spec: falconv1alpha1.FalconImageAnalyzerSpec{
 					InstallNamespace: imageAnalyzerNamespacedName.Namespace,
 					FalconAPI: &falconv1alpha1.FalconAPI{
-						ClientId:     "test-client-id",
-						ClientSecret: "test-client-secret",
-						CloudRegion:  "us-1",
+						CloudRegion: "us-1",
 					},
 					Registry: falconv1alpha1.RegistrySpec{
 						Type: "crowdstrike",
@@ -778,9 +829,7 @@ var _ = Describe("FalconImageAnalyzer controller", func() {
 				Spec: falconv1alpha1.FalconImageAnalyzerSpec{
 					InstallNamespace: imageAnalyzerNamespacedName.Namespace,
 					FalconAPI: &falconv1alpha1.FalconAPI{
-						ClientId:     "test-client-id",
-						ClientSecret: "test-client-secret",
-						CloudRegion:  "us-1",
+						CloudRegion: "us-1",
 					},
 					Registry: falconv1alpha1.RegistrySpec{
 						Type: "crowdstrike",

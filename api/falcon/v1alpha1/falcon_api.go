@@ -25,12 +25,14 @@ type FalconAPI struct {
 	CloudRegion string `json:"cloud_region,omitempty"`
 
 	// Falcon OAuth2 API Client ID
-	// Will be deprecated in the next release; use falconSecret (falcon-client-id) instead.
+	// No longer supported; use falconSecret (falcon-client-id) instead.
+	// +kubebuilder:validation:XValidation:rule="self == '' || (oldSelf.hasValue() && oldSelf.value() == self)",optionalOldSelf=true,message="client_id is no longer supported; use falconSecret (falcon-client-id) instead"
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="Client ID",order=1,xDescriptors="urn:alm:descriptor:com.tectonic.ui:password"
 	ClientId string `json:"client_id,omitempty"`
 
 	// Falcon OAuth2 API Client Secret
-	// Will be deprecated in the next release; use falconSecret (falcon-client-secret) instead.
+	// No longer supported; use falconSecret (falcon-client-secret) instead.
+	// +kubebuilder:validation:XValidation:rule="self == '' || (oldSelf.hasValue() && oldSelf.value() == self)",optionalOldSelf=true,message="client_secret is no longer supported; use falconSecret (falcon-client-secret) instead"
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="Client Secret",order=2,xDescriptors="urn:alm:descriptor:com.tectonic.ui:password"
 	ClientSecret string `json:"client_secret,omitempty"`
 

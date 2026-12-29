@@ -1496,11 +1496,12 @@ var _ = Describe("falcon", Ordered, func() {
 			kacConfig.validateWorkloadImage(Equal(bundledImage))
 		})
 
-		It("should use the bundled image when only client_id is set", func() {
+		It("should reject an inline client_id and leave nothing to reconcile", func() {
 			admission := newAdmission()
 			admission.Spec.FalconAPI = &falconv1alpha1.FalconAPI{ClientId: "e2e-client-id-only", CloudRegion: "us-1"}
-			Expect(applyManifest(admission, kacConfig.namespace)).To(Succeed())
-			kacConfig.validateWorkloadImage(Equal(bundledImage))
+			err := applyManifest(admission, kacConfig.namespace)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("client_id is no longer supported; use falconSecret (falcon-client-id) instead"))
 		})
 
 		It("should prefer image over the bundled image", func() {
@@ -1622,11 +1623,12 @@ var _ = Describe("falcon", Ordered, func() {
 			sidecarConfig.validateWorkloadImage(Equal(bundledImage))
 		})
 
-		It("should use the bundled image when only client_id is set", func() {
+		It("should reject an inline client_id and leave nothing to reconcile", func() {
 			container := newContainer()
 			container.Spec.FalconAPI = &falconv1alpha1.FalconAPI{ClientId: "e2e-client-id-only", CloudRegion: "us-1"}
-			Expect(applyManifest(container, sidecarConfig.namespace)).To(Succeed())
-			sidecarConfig.validateWorkloadImage(Equal(bundledImage))
+			err := applyManifest(container, sidecarConfig.namespace)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("client_id is no longer supported; use falconSecret (falcon-client-id) instead"))
 		})
 
 		It("should prefer image over the bundled image", func() {
@@ -1709,11 +1711,12 @@ var _ = Describe("falcon", Ordered, func() {
 			nodeConfig.validateWorkloadImage(Equal(bundledImage))
 		})
 
-		It("should use the bundled image when only client_id is set", func() {
+		It("should reject an inline client_id and leave nothing to reconcile", func() {
 			nodeSensor := newNodeSensor()
 			nodeSensor.Spec.FalconAPI = &falconv1alpha1.FalconAPI{ClientId: "e2e-client-id-only", CloudRegion: "us-1"}
-			Expect(applyManifest(nodeSensor, nodeConfig.namespace)).To(Succeed())
-			nodeConfig.validateWorkloadImage(Equal(bundledImage))
+			err := applyManifest(nodeSensor, nodeConfig.namespace)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("client_id is no longer supported; use falconSecret (falcon-client-id) instead"))
 		})
 
 		It("should prefer node.image over the bundled image", func() {

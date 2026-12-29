@@ -29,10 +29,11 @@ const (
 	analyzerConfigMapName = testAnalyzerName + "-config"
 	analyzerSecretName    = analyzerConfigMapName + "-secret"
 	sensitiveVersionKey   = "falcon.sensitive.version"
+	credentialsSecret     = "falcon-credentials"
 )
 
 // newAnalyzerTest returns a reconciler backed by a fake client and a FalconImageAnalyzer that reconciles without
-// network access, since spec.image and the CID are set.
+// network access, since spec.image and the CID are set. The client credentials come from the falconSecret Secret.
 func newAnalyzerTest(t *testing.T) (*FalconImageAnalyzerReconciler, *falconv1alpha1.FalconImageAnalyzer) {
 	t.Helper()
 	scheme := runtime.NewScheme()
@@ -46,14 +47,21 @@ func newAnalyzerTest(t *testing.T) (*FalconImageAnalyzerReconciler, *falconv1alp
 			InstallNamespace: testAnalyzerNamespace,
 			Image:            "example.com/falcon-imageanalyzer:1.2.3",
 			FalconAPI: &falconv1alpha1.FalconAPI{
-				CID:          &cid,
-				CloudRegion:  "us-1",
-				ClientId:     testClientID,
-				ClientSecret: testClientSecret,
+				CID:         &cid,
+				CloudRegion: "us-1",
 			},
+			FalconSecret: falconv1alpha1.FalconSecret{Enabled: true, Namespace: testAnalyzerNamespace, SecretName: credentialsSecret},
 		},
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(fia).WithStatusSubresource(fia).Build()
+	credentials := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: credentialsSecret, Namespace: testAnalyzerNamespace},
+		Data: map[string][]byte{
+			"falcon-cid":           []byte(cid),
+			"falcon-client-id":     []byte(testClientID),
+			"falcon-client-secret": []byte(testClientSecret),
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(fia, credentials).WithStatusSubresource(fia).Build()
 	return &FalconImageAnalyzerReconciler{Client: c, Reader: c, Scheme: scheme}, fia
 }
 
@@ -93,11 +101,18 @@ func loadsSecret(envFrom []corev1.EnvFromSource, name string) bool {
 	return false
 }
 
-func setClientSecret(t *testing.T, r *FalconImageAnalyzerReconciler, fia *falconv1alpha1.FalconImageAnalyzer, secret string) {
+// setClientSecret stores secret in the falconSecret Secret, or removes the credentials when secret is empty.
+func setClientSecret(t *testing.T, r *FalconImageAnalyzerReconciler, secret string) {
 	t.Helper()
-	current := &falconv1alpha1.FalconImageAnalyzer{}
-	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(fia), current))
-	current.Spec.FalconAPI.ClientSecret = secret
+	current := &corev1.Secret{}
+	key := types.NamespacedName{Name: credentialsSecret, Namespace: testAnalyzerNamespace}
+	require.NoError(t, r.Get(context.Background(), key, current))
+	if secret == "" {
+		delete(current.Data, "falcon-client-id")
+		delete(current.Data, "falcon-client-secret")
+	} else {
+		current.Data["falcon-client-secret"] = []byte(secret)
+	}
 	require.NoError(t, r.Update(context.Background(), current))
 }
 
@@ -124,9 +139,7 @@ func TestReconcile_ClientCredentialsInSecretNotConfigMap(t *testing.T) {
 // The workload requires the Secret, so it must exist even when there is nothing sensitive to store.
 func TestReconcile_SecretCreatedWithoutClientCredentials(t *testing.T) {
 	r, fia := newAnalyzerTest(t)
-	fia.Spec.FalconAPI.ClientId = ""
-	fia.Spec.FalconAPI.ClientSecret = ""
-	require.NoError(t, r.Client.Update(context.Background(), fia))
+	setClientSecret(t, r, "")
 
 	reconcileAnalyzer(t, r, fia)
 
@@ -171,7 +184,7 @@ func TestReconcile_ClientSecretChangeRollsPods(t *testing.T) {
 	cmBefore := getAnalyzerConfigMap(t, r)
 
 	const rotated = "rotated-client-secret"
-	setClientSecret(t, r, fia, rotated)
+	setClientSecret(t, r, rotated)
 	reconcileAnalyzer(t, r, fia)
 	after := getAnalyzerDeployment(t, r)
 
@@ -191,7 +204,7 @@ func TestReconcile_NoAnnotationHoldsCredentials(t *testing.T) {
 	r, fia := newAnalyzerTest(t)
 	reconcileAnalyzer(t, r, fia)
 	const rotated = "rotated-client-secret"
-	setClientSecret(t, r, fia, rotated)
+	setClientSecret(t, r, rotated)
 	reconcileAnalyzer(t, r, fia)
 
 	dep := getAnalyzerDeployment(t, r)

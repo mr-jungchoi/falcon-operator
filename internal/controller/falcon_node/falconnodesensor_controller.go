@@ -45,7 +45,7 @@ type FalconNodeSensorReconciler struct {
 	Recorder        events.EventRecorder
 	reconcileObject func(client.Object)
 	tracker         sensorversion.Tracker
-	deprecations    k8sutils.DeprecationWarner
+	deprecations    k8sutils.DeprecationReporter
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -122,7 +122,12 @@ func (r *FalconNodeSensorReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
-	r.deprecations.Warn(r.Recorder, nodesensor, k8sutils.InlineSecretFields(nodesensor.Spec.FalconAPI, &nodesensor.Spec.Falcon.FalconSensor))
+	// Runs before any workload change. A resource being deleted is not stopped, so that it can still run the finalizer
+	// below.
+	if err := r.deprecations.Check(ctx, r.Client, logger, r.Recorder, nodesensor, &nodesensor.Status.Conditions,
+		k8sutils.InlineSecretFields(nodesensor.Spec.FalconAPI, &nodesensor.Spec.Falcon.FalconSensor)); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	if nodesensor.Spec.Node.Backend != "" {
 		logger.V(1).Info("FalconNodeSensor backend field is deprecated and will be ignored; It may be removed in a future sensor release.", "backend", nodesensor.Spec.Node.Backend)

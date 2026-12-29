@@ -44,7 +44,7 @@ type FalconAdmissionReconciler struct {
 	Recorder  events.EventRecorder
 	OpenShift bool
 
-	deprecations k8sutils.DeprecationWarner
+	deprecations k8sutils.DeprecationReporter
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -129,7 +129,10 @@ func (r *FalconAdmissionReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 
 	// Must run before injectFalconSecretData, which overwrites these fields with the falconSecret values.
-	r.deprecations.Warn(r.Recorder, falconAdmission, k8sutils.InlineSecretFields(falconAdmission.Spec.FalconAPI, &falconAdmission.Spec.Falcon))
+	if err := r.deprecations.Check(ctx, r.Client, log, r.Recorder, falconAdmission, &falconAdmission.Status.Conditions,
+		k8sutils.InlineSecretFields(falconAdmission.Spec.FalconAPI, &falconAdmission.Spec.Falcon)); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	validate, err := k8sutils.CheckRunningPodLabels(r.Reader, ctx, falconAdmission.Spec.InstallNamespace, common.CRLabels("deployment", falconAdmission.Name, common.FalconAdmissionController))
 	if err != nil {

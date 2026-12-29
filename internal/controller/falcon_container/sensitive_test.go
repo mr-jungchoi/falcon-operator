@@ -27,11 +27,12 @@ const (
 	testInstallNamespace = "falcon-system"
 	testProvisionToken   = "0123abcd"
 	provisionTokenKey    = "FALCONCTL_OPT_PROVISIONING_TOKEN"
+	credentialsSecret    = "falcon-credentials"
 	injectorSecretName   = injectorConfigMapName + "-secret"
 )
 
 // newInjectorTest returns a reconciler backed by a fake client and a FalconContainer that reconciles without network
-// access, since spec.image is set.
+// access, since spec.image is set. The CID and the provisioning token come from the falconSecret Secret.
 func newInjectorTest(t *testing.T) (*FalconContainerReconciler, *falconv1alpha1.FalconContainer) {
 	t.Helper()
 	scheme := runtime.NewScheme()
@@ -45,12 +46,20 @@ func newInjectorTest(t *testing.T) (*FalconContainerReconciler, *falconv1alpha1.
 		ObjectMeta: metav1.ObjectMeta{Name: "test-falconcontainer", UID: "uid-test-falconcontainer"},
 		Spec: falconv1alpha1.FalconContainerSpec{
 			InstallNamespace: testInstallNamespace,
-			Falcon:           falconv1alpha1.FalconSensor{CID: &cid, PToken: testProvisionToken},
+			Falcon:           falconv1alpha1.FalconSensor{CID: &cid},
+			FalconSecret:     falconv1alpha1.FalconSecret{Enabled: true, Namespace: testInstallNamespace, SecretName: credentialsSecret},
 			Image:            &image,
 			Injector:         falconv1alpha1.FalconContainerInjectorSpec{ListenPort: &port},
 		},
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(fc).WithStatusSubresource(fc).Build()
+	credentials := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: credentialsSecret, Namespace: testInstallNamespace},
+		Data: map[string][]byte{
+			"falcon-cid":                []byte(cid),
+			"falcon-provisioning-token": []byte(testProvisionToken),
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(fc, credentials).WithStatusSubresource(fc).Build()
 	tracker, cancel := sensorversion.NewTestTracker()
 	t.Cleanup(cancel)
 	return &FalconContainerReconciler{Client: c, Reader: c, Scheme: scheme, tracker: tracker}, fc
@@ -94,12 +103,18 @@ func loadsSecret(envFrom []corev1.EnvFromSource, name string) bool {
 	return false
 }
 
-func setProvisioningToken(t *testing.T, r *FalconContainerReconciler, fc *falconv1alpha1.FalconContainer, token string) {
+// setProvisioningToken stores token in the falconSecret Secret, or removes the key when token is empty.
+func setProvisioningToken(t *testing.T, r *FalconContainerReconciler, token string) {
 	t.Helper()
-	current := &falconv1alpha1.FalconContainer{}
-	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(fc), current))
-	current.Spec.Falcon.PToken = token
-	require.NoError(t, r.Client.Update(context.Background(), current))
+	secret := &corev1.Secret{}
+	key := types.NamespacedName{Name: credentialsSecret, Namespace: testInstallNamespace}
+	require.NoError(t, r.Get(context.Background(), key, secret))
+	if token == "" {
+		delete(secret.Data, "falcon-provisioning-token")
+	} else {
+		secret.Data["falcon-provisioning-token"] = []byte(token)
+	}
+	require.NoError(t, r.Client.Update(context.Background(), secret))
 }
 
 // A provisioning token in the ConfigMap is readable by anyone who can read ConfigMaps in the namespace.
@@ -123,7 +138,7 @@ func TestReconcile_ProvisioningTokenInSecretNotConfigMap(t *testing.T) {
 // The split must run after the user's additional variables are merged in, which are uppercased into the same data.
 func TestReconcile_AdditionalEnvProvisioningTokenInSecretNotConfigMap(t *testing.T) {
 	r, fc := newInjectorTest(t)
-	fc.Spec.Falcon.PToken = ""
+	setProvisioningToken(t, r, "")
 	fc.Spec.Injector.AdditionalEnvironmentVariables = &map[string]string{"falconctl_opt_provisioning_token": "from-additional-env"}
 	require.NoError(t, r.Client.Update(context.Background(), fc))
 
@@ -136,8 +151,7 @@ func TestReconcile_AdditionalEnvProvisioningTokenInSecretNotConfigMap(t *testing
 // The workload requires the Secret, so it must exist even when there is nothing sensitive to store.
 func TestReconcile_SecretCreatedWithoutProvisioningToken(t *testing.T) {
 	r, fc := newInjectorTest(t)
-	fc.Spec.Falcon.PToken = ""
-	require.NoError(t, r.Client.Update(context.Background(), fc))
+	setProvisioningToken(t, r, "")
 
 	reconcileInjector(t, r, fc)
 
@@ -182,7 +196,7 @@ func TestReconcile_TokenChangeRollsPods(t *testing.T) {
 	cmBefore := getInjectorConfigMap(t, r)
 
 	const rotated = "4567cdef"
-	setProvisioningToken(t, r, fc, rotated)
+	setProvisioningToken(t, r, rotated)
 	reconcileInjector(t, r, fc)
 	after := getInjectorDeployment(t, r)
 
@@ -202,7 +216,7 @@ func TestReconcile_NoAnnotationHoldsToken(t *testing.T) {
 	r, fc := newInjectorTest(t)
 	reconcileInjector(t, r, fc)
 	const rotated = "4567cdef"
-	setProvisioningToken(t, r, fc, rotated)
+	setProvisioningToken(t, r, rotated)
 	reconcileInjector(t, r, fc)
 
 	dep := getInjectorDeployment(t, r)

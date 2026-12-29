@@ -2,6 +2,7 @@ package falcon
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"maps"
 	"time"
@@ -9,6 +10,7 @@ import (
 	falconv1alpha1 "github.com/crowdstrike/falcon-operator/api/falcon/v1alpha1"
 	k8sutils "github.com/crowdstrike/falcon-operator/internal/controller/common"
 	"github.com/crowdstrike/falcon-operator/internal/controller/common/sensorversion"
+	"github.com/crowdstrike/falcon-operator/internal/crdtest"
 	internalErrors "github.com/crowdstrike/falcon-operator/internal/errors"
 	"github.com/crowdstrike/falcon-operator/pkg/common"
 	. "github.com/onsi/ginkgo/v2"
@@ -17,6 +19,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
@@ -94,7 +97,7 @@ var _ = Describe("FalconContainer controller", func() {
 			_ = k8sClient.Delete(ctx, &testNamespace)
 		})
 
-		Context("with a deprecation event recorder", func() {
+		Context("with fields that are no longer supported", func() {
 			const clientSecret = "inline-client-secret-value"
 			const provisioningToken = "0123abcd"
 			const aidrToken = "inline-aidr-token-value"
@@ -139,39 +142,94 @@ var _ = Describe("FalconContainer controller", func() {
 				cancelTracker()
 			})
 
-			It("warns once about the inline credentials without leaking their values", func() {
+			// A resource that sets these fields cannot be created through the API server any more, so seed one the way an
+			// earlier release stored it.
+			It("stops with a terminal error, a Failed condition and a Warning event, and creates no workload", func() {
+				const want = "spec.falcon_api.client_id, spec.falcon_api.client_secret, spec.falcon.provisioning_token are no longer supported; use falconSecret instead. Remove the fields to resume reconciliation."
 				falconContainer := newContainer()
 				falconContainer.Spec.FalconAPI = &falconv1alpha1.FalconAPI{ClientId: "inline-client-id", ClientSecret: clientSecret}
 				falconContainer.Spec.Falcon.PToken = provisioningToken
-				Expect(k8sClient.Create(ctx, falconContainer)).To(Succeed())
+				Expect(crdtest.Seed(ctx, k8sClient, falconContainer)).To(Succeed())
 
-				reconcileContainer(3)
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: containerNamespacedName})
+
+				Expect(err).To(HaveOccurred())
+				Expect(stderrors.Is(err, reconcile.TerminalError(nil))).To(BeTrue(), "the error must be terminal so it is not retried with backoff: %v", err)
+				Expect(err.Error()).To(ContainSubstring(want))
+				Expect(err.Error()).NotTo(ContainSubstring(clientSecret))
+				Expect(err.Error()).NotTo(ContainSubstring(provisioningToken))
+
+				stored := &falconv1alpha1.FalconContainer{}
+				Expect(k8sReader.Get(ctx, containerNamespacedName, stored)).To(Succeed())
+				cond := meta.FindStatusCondition(stored.Status.Conditions, falconv1alpha1.ConditionFailed)
+				Expect(cond).NotTo(BeNil())
+				Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+				Expect(cond.Reason).To(Equal(falconv1alpha1.ReasonDeprecatedField))
+				Expect(cond.Message).To(Equal(want))
 
 				Expect(recorder.Events).To(HaveLen(1))
-				event := <-recorder.Events
-				Expect(event).To(ContainSubstring("Warning DeprecatedInlineValue"))
-				Expect(event).To(ContainSubstring("spec.falcon_api.client_secret"))
-				Expect(event).To(ContainSubstring("spec.falcon.provisioning_token"))
-				Expect(event).To(ContainSubstring("falconSecret"))
-				Expect(event).NotTo(ContainSubstring(clientSecret))
-				Expect(event).NotTo(ContainSubstring(provisioningToken))
+				Expect(<-recorder.Events).To(Equal("Warning DeprecatedFieldSet " + want))
+
+				By("Leaving the cluster untouched")
+				deployments := &appsv1.DeploymentList{}
+				Expect(k8sReader.List(ctx, deployments, client.InNamespace(testNamespace.Name))).To(Succeed())
+				Expect(deployments.Items).To(BeEmpty())
+				configMaps := &corev1.ConfigMapList{}
+				Expect(k8sReader.List(ctx, configMaps, client.InNamespace(testNamespace.Name))).To(Succeed())
+				Expect(configMaps.Items).To(BeEmpty())
 			})
 
-			It("warns about the AI-DR collector token and points to useExistingSecret", func() {
+			It("names the AI-DR collector token and points to useExistingSecret", func() {
 				falconContainer := newContainer()
 				falconContainer.Spec.Injector.AITap.AidrCollectorApiToken = aidrToken
-				Expect(k8sClient.Create(ctx, falconContainer)).To(Succeed())
+				Expect(crdtest.Seed(ctx, k8sClient, falconContainer)).To(Succeed())
 
-				reconcileContainer(3)
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: containerNamespacedName})
 
+				Expect(err).To(HaveOccurred())
+				Expect(stderrors.Is(err, reconcile.TerminalError(nil))).To(BeTrue())
+				Expect(err.Error()).To(ContainSubstring("spec.injector.aitap.aidrCollectorApiToken is no longer supported; use aitap.useExistingSecret with aitap.aidrSecretName instead"))
+				Expect(err.Error()).NotTo(ContainSubstring(aidrToken))
 				Expect(recorder.Events).To(HaveLen(1))
-				event := <-recorder.Events
-				Expect(event).To(ContainSubstring("spec.injector.aitap.aidrCollectorApiToken"))
-				Expect(event).To(ContainSubstring("useExistingSecret"))
-				Expect(event).NotTo(ContainSubstring(aidrToken))
 			})
 
-			It("does not warn when the credentials come from falconSecret", func() {
+			It("keeps returning the error, but emits the event once per generation", func() {
+				falconContainer := newContainer()
+				falconContainer.Spec.Falcon.PToken = provisioningToken
+				Expect(crdtest.Seed(ctx, k8sClient, falconContainer)).To(Succeed())
+
+				for range 3 {
+					_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: containerNamespacedName})
+					Expect(stderrors.Is(err, reconcile.TerminalError(nil))).To(BeTrue())
+				}
+
+				Expect(recorder.Events).To(HaveLen(1))
+			})
+
+			It("reconciles normally once the fields are removed, and clears the condition", func() {
+				falconContainer := newContainer()
+				falconContainer.Spec.Falcon.PToken = provisioningToken
+				Expect(crdtest.Seed(ctx, k8sClient, falconContainer)).To(Succeed())
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: containerNamespacedName})
+				Expect(err).To(HaveOccurred())
+
+				By("Removing the field")
+				cr := &falconv1alpha1.FalconContainer{}
+				Expect(k8sClient.Get(ctx, containerNamespacedName, cr)).To(Succeed())
+				cr.Spec.Falcon.PToken = ""
+				Expect(k8sClient.Update(ctx, cr)).To(Succeed())
+
+				reconcileContainer(1)
+
+				stored := &falconv1alpha1.FalconContainer{}
+				Expect(k8sReader.Get(ctx, containerNamespacedName, stored)).To(Succeed())
+				for _, c := range stored.Status.Conditions {
+					Expect(c.Reason).NotTo(Equal(falconv1alpha1.ReasonDeprecatedField), "the condition %s must not outlive the field", c.Type)
+				}
+				Expect(stored.Status.Conditions).NotTo(BeEmpty(), "the reconcile must have gone on and written its own conditions")
+			})
+
+			It("does not report a resource whose credentials come from falconSecret", func() {
 				const secretName = "falcon-credentials"
 				Expect(k8sClient.Create(ctx, &corev1.Secret{
 					ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: testNamespace.Name},
@@ -189,14 +247,19 @@ var _ = Describe("FalconContainer controller", func() {
 
 				reconcileContainer(4)
 
-				By("Checking the Secret values were injected, so the warning had the chance to fire on them")
+				By("Checking the Secret values were injected, so a check after the injection would have fired on them")
 				sensitive := &corev1.Secret{}
 				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: injectorConfigMapName + "-secret", Namespace: testNamespace.Name}, sensitive)).To(Succeed())
 				Expect(string(sensitive.Data["FALCONCTL_OPT_PROVISIONING_TOKEN"])).To(Equal(provisioningToken))
 				Expect(recorder.Events).To(BeEmpty())
+				stored := &falconv1alpha1.FalconContainer{}
+				Expect(k8sReader.Get(ctx, containerNamespacedName, stored)).To(Succeed())
+				for _, c := range stored.Status.Conditions {
+					Expect(c.Reason).NotTo(Equal(falconv1alpha1.ReasonDeprecatedField))
+				}
 			})
 
-			It("does not warn when the FalconContainer is owned by a FalconDeployment", func() {
+			It("does not report a FalconContainer that is owned by a FalconDeployment", func() {
 				falconContainer := newContainer()
 				falconContainer.Spec.Falcon.PToken = provisioningToken
 				falconContainer.OwnerReferences = []metav1.OwnerReference{{
@@ -207,7 +270,7 @@ var _ = Describe("FalconContainer controller", func() {
 					Controller:         ptr.To(true),
 					BlockOwnerDeletion: ptr.To(true),
 				}}
-				Expect(k8sClient.Create(ctx, falconContainer)).To(Succeed())
+				Expect(crdtest.Seed(ctx, k8sClient, falconContainer)).To(Succeed())
 
 				reconcileContainer(3)
 

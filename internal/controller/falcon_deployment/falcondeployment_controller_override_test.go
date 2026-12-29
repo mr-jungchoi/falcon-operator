@@ -19,14 +19,10 @@ var _ = Describe("FalconDeployment Controller", func() {
 	Context("FalconDeployment controller no override test", func() {
 		FalconDeploymentName := "test-falcondeployment"
 		FalconDeploymentOverrideName := "test-falcondeployment-override"
-		falconClientID := "12345678912345678912345678912345"
-		falconSecret := "32165498732165498732165498732165498732165"
 		falconCID := "1234567890ABCDEF1234567890ABCDEF-12"
 		falconCloudRegion := "us-1"
 		defaultRegistryName := "crowdstrike"
 		overrideRegistryName := "ecr"
-		overrideFalconClientID := "11111111111111111111111111111111"
-		overrideFalconSecret := "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
 		overrideFalconCID := "11111111111111111111111111111111-FF"
 		overrideFalconCloudRegion := "us-2"
 		sidecarSensorNamespace := "falcon-system"
@@ -98,17 +94,13 @@ var _ = Describe("FalconDeployment Controller", func() {
 		}
 
 		mockFalconAPI := falconv1alpha1.FalconAPI{
-			CloudRegion:  falconCloudRegion,
-			ClientId:     falconClientID,
-			ClientSecret: falconSecret,
-			CID:          &falconCID,
+			CloudRegion: falconCloudRegion,
+			CID:         &falconCID,
 		}
 
 		overrideFalconAPI := falconv1alpha1.FalconAPI{
-			CloudRegion:  overrideFalconCloudRegion,
-			ClientId:     overrideFalconClientID,
-			ClientSecret: overrideFalconSecret,
-			CID:          &overrideFalconCID,
+			CloudRegion: overrideFalconCloudRegion,
+			CID:         &overrideFalconCID,
 		}
 
 		falconSecretNameSpace := "falcon-secrets"
@@ -184,36 +176,32 @@ var _ = Describe("FalconDeployment Controller", func() {
 			})
 			Expect(err).To(Not(HaveOccurred()))
 
-			By("Validate FalconDeployment top level FalconAPI credentials are used in the child CRs - FalconAdmission - without overrides")
+			By("Validate FalconDeployment top level FalconAPI settings are used in the child CRs - FalconAdmission - without overrides")
 			falconAdmission := &falconv1alpha1.FalconAdmission{}
 			err = k8sClient.Get(ctx, typeAdmissionNamespacedName, falconAdmission)
 			Expect(err).To(Not(HaveOccurred()))
-			Expect(falconAdmission.Spec.FalconAPI.ClientId).To(Equal(mockFalconAPI.ClientId))
-			Expect(falconAdmission.Spec.FalconAPI.ClientSecret).To(Equal(mockFalconAPI.ClientSecret))
+			Expect(falconAdmission.Spec.FalconAPI.CID).To(Equal(mockFalconAPI.CID))
 			Expect(falconAdmission.Spec.FalconAPI.CloudRegion).To(Equal(mockFalconAPI.CloudRegion))
 
-			By("Validate FalconDeployment top level FalconAPI credentials are used in the child CRs - FalconImageAnalyzer - without overrides")
+			By("Validate FalconDeployment top level FalconAPI settings are used in the child CRs - FalconImageAnalyzer - without overrides")
 			falconImageAnalyzer := &falconv1alpha1.FalconImageAnalyzer{}
 			err = k8sClient.Get(ctx, typeIARNamespacedName, falconImageAnalyzer)
 			Expect(err).To(Not(HaveOccurred()))
-			Expect(falconImageAnalyzer.Spec.FalconAPI.ClientId).To(Equal(mockFalconAPI.ClientId))
-			Expect(falconImageAnalyzer.Spec.FalconAPI.ClientSecret).To(Equal(mockFalconAPI.ClientSecret))
+			Expect(falconImageAnalyzer.Spec.FalconAPI.CID).To(Equal(mockFalconAPI.CID))
 			Expect(falconImageAnalyzer.Spec.FalconAPI.CloudRegion).To(Equal(mockFalconAPI.CloudRegion))
 
-			By("Validate FalconDeployment top level FalconAPI credentials are used in the child CRss - FalconNodeSensor - without overrides")
+			By("Validate FalconDeployment top level FalconAPI settings are used in the child CRss - FalconNodeSensor - without overrides")
 			falconNodeSensor := &falconv1alpha1.FalconNodeSensor{}
 			err = k8sClient.Get(ctx, typeNodeNamespacedName, falconNodeSensor)
 			Expect(err).To(Not(HaveOccurred()))
-			Expect(falconNodeSensor.Spec.FalconAPI.ClientId).To(Equal(mockFalconAPI.ClientId))
-			Expect(falconNodeSensor.Spec.FalconAPI.ClientSecret).To(Equal(mockFalconAPI.ClientSecret))
+			Expect(falconNodeSensor.Spec.FalconAPI.CID).To(Equal(mockFalconAPI.CID))
 			Expect(falconNodeSensor.Spec.FalconAPI.CloudRegion).To(Equal(mockFalconAPI.CloudRegion))
 
-			By("Validate FalconDeployment top level FalconAPI credentials are used in the child CRs - FalconContainer - without overrides")
+			By("Validate FalconDeployment top level FalconAPI settings are used in the child CRs - FalconContainer - without overrides")
 			falconContainer := &falconv1alpha1.FalconContainer{}
 			err = k8sClient.Get(ctx, typeContainerNamespacedName, falconContainer)
 			Expect(err).To(Not(HaveOccurred()))
-			Expect(falconContainer.Spec.FalconAPI.ClientId).To(Equal(mockFalconAPI.ClientId))
-			Expect(falconContainer.Spec.FalconAPI.ClientSecret).To(Equal(mockFalconAPI.ClientSecret))
+			Expect(falconContainer.Spec.FalconAPI.CID).To(Equal(mockFalconAPI.CID))
 			Expect(falconContainer.Spec.FalconAPI.CloudRegion).To(Equal(mockFalconAPI.CloudRegion))
 
 			By("Validate FalconDeployment top level FalconSecret spec is used in the child CRs - without overrides")
@@ -287,37 +275,33 @@ var _ = Describe("FalconDeployment Controller", func() {
 			})
 			Expect(err).To(Not(HaveOccurred()))
 
-			By("Validate override FalconAPI credentials are used in the child CRs - FalconAdmission - With Overrides")
+			By("Validate override FalconAPI settings are used in the child CRs - FalconAdmission - With Overrides")
 			falconAdmission = &falconv1alpha1.FalconAdmission{}
 			err = k8sClient.Get(ctx, typeAdmissionNamespacedOverrideName, falconAdmission)
 			fmt.Println(falconAdmission.Spec.FalconAPI)
 			Expect(err).To(Not(HaveOccurred()))
-			Expect(falconAdmission.Spec.FalconAPI.ClientId).To(Equal(overrideFalconAPI.ClientId))
-			Expect(falconAdmission.Spec.FalconAPI.ClientSecret).To(Equal(overrideFalconAPI.ClientSecret))
+			Expect(falconAdmission.Spec.FalconAPI.CID).To(Equal(overrideFalconAPI.CID))
 			Expect(falconAdmission.Spec.FalconAPI.CloudRegion).To(Equal(overrideFalconAPI.CloudRegion))
 
-			By("Validate override FalconAPI credentials are used in the child CRs - FalconImageAnalyzer - With Overrides")
+			By("Validate override FalconAPI settings are used in the child CRs - FalconImageAnalyzer - With Overrides")
 			falconImageAnalyzer = &falconv1alpha1.FalconImageAnalyzer{}
 			err = k8sClient.Get(ctx, typeIARNamespacedOverrideName, falconImageAnalyzer)
 			Expect(err).To(Not(HaveOccurred()))
-			Expect(falconImageAnalyzer.Spec.FalconAPI.ClientId).To(Equal(overrideFalconAPI.ClientId))
-			Expect(falconImageAnalyzer.Spec.FalconAPI.ClientSecret).To(Equal(overrideFalconAPI.ClientSecret))
+			Expect(falconImageAnalyzer.Spec.FalconAPI.CID).To(Equal(overrideFalconAPI.CID))
 			Expect(falconImageAnalyzer.Spec.FalconAPI.CloudRegion).To(Equal(overrideFalconAPI.CloudRegion))
 
-			By("Validate override FalconAPI credentials are used in the child CRss - FalconNodeSensor - With Overrides")
+			By("Validate override FalconAPI settings are used in the child CRss - FalconNodeSensor - With Overrides")
 			falconNodeSensor = &falconv1alpha1.FalconNodeSensor{}
 			err = k8sClient.Get(ctx, typeNodeNamespacedOverrideName, falconNodeSensor)
 			Expect(err).To(Not(HaveOccurred()))
-			Expect(falconNodeSensor.Spec.FalconAPI.ClientId).To(Equal(overrideFalconAPI.ClientId))
-			Expect(falconNodeSensor.Spec.FalconAPI.ClientSecret).To(Equal(overrideFalconAPI.ClientSecret))
+			Expect(falconNodeSensor.Spec.FalconAPI.CID).To(Equal(overrideFalconAPI.CID))
 			Expect(falconNodeSensor.Spec.FalconAPI.CloudRegion).To(Equal(overrideFalconAPI.CloudRegion))
 
-			By("Validate override FalconAPI credentials are used in the child CRs - FalconContainer - With Overrides")
+			By("Validate override FalconAPI settings are used in the child CRs - FalconContainer - With Overrides")
 			falconContainer = &falconv1alpha1.FalconContainer{}
 			err = k8sClient.Get(ctx, typeContainerNamespacedOverrideName, falconContainer)
 			Expect(err).To(Not(HaveOccurred()))
-			Expect(falconContainer.Spec.FalconAPI.ClientId).To(Equal(overrideFalconAPI.ClientId))
-			Expect(falconContainer.Spec.FalconAPI.ClientSecret).To(Equal(overrideFalconAPI.ClientSecret))
+			Expect(falconContainer.Spec.FalconAPI.CID).To(Equal(overrideFalconAPI.CID))
 			Expect(falconContainer.Spec.FalconAPI.CloudRegion).To(Equal(overrideFalconAPI.CloudRegion))
 
 			By("Validate lower level FalconSecret spec is used in the child CRs - with overrides")

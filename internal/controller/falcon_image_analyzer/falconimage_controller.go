@@ -44,7 +44,7 @@ type FalconImageAnalyzerReconciler struct {
 	Recorder  events.EventRecorder
 	OpenShift bool
 
-	deprecations k8sutils.DeprecationWarner
+	deprecations k8sutils.DeprecationReporter
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -114,7 +114,10 @@ func (r *FalconImageAnalyzerReconciler) Reconcile(ctx context.Context, req ctrl.
 	}
 
 	// Must run before injectFalconSecretData, which overwrites these fields with the falconSecret values.
-	r.deprecations.Warn(r.Recorder, falconImageAnalyzer, k8sutils.InlineSecretFields(falconImageAnalyzer.Spec.FalconAPI, nil))
+	if err := r.deprecations.Check(ctx, r.Client, log, r.Recorder, falconImageAnalyzer, &falconImageAnalyzer.Status.Conditions,
+		k8sutils.InlineSecretFields(falconImageAnalyzer.Spec.FalconAPI, nil)); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	validate, err := k8sutils.CheckRunningPodLabels(r.Reader, ctx, falconImageAnalyzer.Spec.InstallNamespace, common.CRLabels("deployment", falconImageAnalyzer.Name, common.FalconImageAnalyzer))
 	if err != nil {

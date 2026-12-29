@@ -106,13 +106,25 @@ spec:
                   client_id:
                     description: |-
                       Falcon OAuth2 API Client ID
-                      Will be deprecated in the next release; use falconSecret (falcon-client-id) instead.
+                      No longer supported; use falconSecret (falcon-client-id) instead.
                     type: string
+                    x-kubernetes-validations:
+                    - message: client_id is no longer supported; use falconSecret
+                        (falcon-client-id) instead
+                      optionalOldSelf: true
+                      rule: self == '' || (oldSelf.hasValue() && oldSelf.value() ==
+                        self)
                   client_secret:
                     description: |-
                       Falcon OAuth2 API Client Secret
-                      Will be deprecated in the next release; use falconSecret (falcon-client-secret) instead.
+                      No longer supported; use falconSecret (falcon-client-secret) instead.
                     type: string
+                    x-kubernetes-validations:
+                    - message: client_secret is no longer supported; use falconSecret
+                        (falcon-client-secret) instead
+                      optionalOldSelf: true
+                      rule: self == '' || (oldSelf.hasValue() && oldSelf.value() ==
+                        self)
                   cloud_region:
                     default: autodiscover
                     description: Cloud Region defines CrowdStrike Falcon Cloud Region
@@ -843,9 +855,15 @@ spec:
                       provisioning_token:
                         description: |-
                           Installation token that prevents unauthorized hosts from being accidentally or maliciously added to your customer ID (CID).
-                          Will be deprecated in the next release; use falconSecret (falcon-provisioning-token) instead.
+                          No longer supported; use falconSecret (falcon-provisioning-token) instead.
                         pattern: ^[0-9a-fA-F]{8}$
                         type: string
+                        x-kubernetes-validations:
+                        - message: provisioning_token is no longer supported; use
+                            falconSecret (falcon-provisioning-token) instead
+                          optionalOldSelf: true
+                          rule: self == '' || (oldSelf.hasValue() && oldSelf.value()
+                            == self)
                       tags:
                         description: 'Sensor grouping tags are optional, user-defined
                           identifiers that can used to group and filter hosts. Allowed
@@ -880,13 +898,25 @@ spec:
                       client_id:
                         description: |-
                           Falcon OAuth2 API Client ID
-                          Will be deprecated in the next release; use falconSecret (falcon-client-id) instead.
+                          No longer supported; use falconSecret (falcon-client-id) instead.
                         type: string
+                        x-kubernetes-validations:
+                        - message: client_id is no longer supported; use falconSecret
+                            (falcon-client-id) instead
+                          optionalOldSelf: true
+                          rule: self == '' || (oldSelf.hasValue() && oldSelf.value()
+                            == self)
                       client_secret:
                         description: |-
                           Falcon OAuth2 API Client Secret
-                          Will be deprecated in the next release; use falconSecret (falcon-client-secret) instead.
+                          No longer supported; use falconSecret (falcon-client-secret) instead.
                         type: string
+                        x-kubernetes-validations:
+                        - message: client_secret is no longer supported; use falconSecret
+                            (falcon-client-secret) instead
+                          optionalOldSelf: true
+                          rule: self == '' || (oldSelf.hasValue() && oldSelf.value()
+                            == self)
                       cloud_region:
                         default: autodiscover
                         description: Cloud Region defines CrowdStrike Falcon Cloud
@@ -3028,9 +3058,15 @@ spec:
                       provisioning_token:
                         description: |-
                           Installation token that prevents unauthorized hosts from being accidentally or maliciously added to your customer ID (CID).
-                          Will be deprecated in the next release; use falconSecret (falcon-provisioning-token) instead.
+                          No longer supported; use falconSecret (falcon-provisioning-token) instead.
                         pattern: ^[0-9a-fA-F]{8}$
                         type: string
+                        x-kubernetes-validations:
+                        - message: provisioning_token is no longer supported; use
+                            falconSecret (falcon-provisioning-token) instead
+                          optionalOldSelf: true
+                          rule: self == '' || (oldSelf.hasValue() && oldSelf.value()
+                            == self)
                       tags:
                         description: 'Sensor grouping tags are optional, user-defined
                           identifiers that can used to group and filter hosts. Allowed
@@ -3061,13 +3097,25 @@ spec:
                       client_id:
                         description: |-
                           Falcon OAuth2 API Client ID
-                          Will be deprecated in the next release; use falconSecret (falcon-client-id) instead.
+                          No longer supported; use falconSecret (falcon-client-id) instead.
                         type: string
+                        x-kubernetes-validations:
+                        - message: client_id is no longer supported; use falconSecret
+                            (falcon-client-id) instead
+                          optionalOldSelf: true
+                          rule: self == '' || (oldSelf.hasValue() && oldSelf.value()
+                            == self)
                       client_secret:
                         description: |-
                           Falcon OAuth2 API Client Secret
-                          Will be deprecated in the next release; use falconSecret (falcon-client-secret) instead.
+                          No longer supported; use falconSecret (falcon-client-secret) instead.
                         type: string
+                        x-kubernetes-validations:
+                        - message: client_secret is no longer supported; use falconSecret
+                            (falcon-client-secret) instead
+                          optionalOldSelf: true
+                          rule: self == '' || (oldSelf.hasValue() && oldSelf.value()
+                            == self)
                       cloud_region:
                         default: autodiscover
                         description: Cloud Region defines CrowdStrike Falcon Cloud
@@ -3127,8 +3175,14 @@ spec:
                           aidrCollectorApiToken:
                             description: |-
                               AI-DR Collector API token for the Application Collector
-                              Will be deprecated in the next release; use useExistingSecret with aidrSecretName instead.
+                              No longer supported; use useExistingSecret with aidrSecretName instead.
                             type: string
+                            x-kubernetes-validations:
+                            - message: aidrCollectorApiToken is no longer supported;
+                                use useExistingSecret with aidrSecretName instead
+                              optionalOldSelf: true
+                              rule: self == '' || (oldSelf.hasValue() && oldSelf.value()
+                                == self)
                           aidrCollectorBaseApiUrl:
                             description: AI-DR Collector Base API URL for the Application
                               Collector (optional)
@@ -5516,13 +5570,25 @@ spec:
                       client_id:
                         description: |-
                           Falcon OAuth2 API Client ID
-                          Will be deprecated in the next release; use falconSecret (falcon-client-id) instead.
+                          No longer supported; use falconSecret (falcon-client-id) instead.
                         type: string
+                        x-kubernetes-validations:
+                        - message: client_id is no longer supported; use falconSecret
+                            (falcon-client-id) instead
+                          optionalOldSelf: true
+                          rule: self == '' || (oldSelf.hasValue() && oldSelf.value()
+                            == self)
                       client_secret:
                         description: |-
                           Falcon OAuth2 API Client Secret
-                          Will be deprecated in the next release; use falconSecret (falcon-client-secret) instead.
+                          No longer supported; use falconSecret (falcon-client-secret) instead.
                         type: string
+                        x-kubernetes-validations:
+                        - message: client_secret is no longer supported; use falconSecret
+                            (falcon-client-secret) instead
+                          optionalOldSelf: true
+                          rule: self == '' || (oldSelf.hasValue() && oldSelf.value()
+                            == self)
                       cloud_region:
                         default: autodiscover
                         description: Cloud Region defines CrowdStrike Falcon Cloud
@@ -6165,9 +6231,15 @@ spec:
                       provisioning_token:
                         description: |-
                           Installation token that prevents unauthorized hosts from being accidentally or maliciously added to your customer ID (CID).
-                          Will be deprecated in the next release; use falconSecret (falcon-provisioning-token) instead.
+                          No longer supported; use falconSecret (falcon-provisioning-token) instead.
                         pattern: ^[0-9a-fA-F]{8}$
                         type: string
+                        x-kubernetes-validations:
+                        - message: provisioning_token is no longer supported; use
+                            falconSecret (falcon-provisioning-token) instead
+                          optionalOldSelf: true
+                          rule: self == '' || (oldSelf.hasValue() && oldSelf.value()
+                            == self)
                       tags:
                         description: 'Sensor grouping tags are optional, user-defined
                           identifiers that can used to group and filter hosts. Allowed
@@ -6202,13 +6274,25 @@ spec:
                       client_id:
                         description: |-
                           Falcon OAuth2 API Client ID
-                          Will be deprecated in the next release; use falconSecret (falcon-client-id) instead.
+                          No longer supported; use falconSecret (falcon-client-id) instead.
                         type: string
+                        x-kubernetes-validations:
+                        - message: client_id is no longer supported; use falconSecret
+                            (falcon-client-id) instead
+                          optionalOldSelf: true
+                          rule: self == '' || (oldSelf.hasValue() && oldSelf.value()
+                            == self)
                       client_secret:
                         description: |-
                           Falcon OAuth2 API Client Secret
-                          Will be deprecated in the next release; use falconSecret (falcon-client-secret) instead.
+                          No longer supported; use falconSecret (falcon-client-secret) instead.
                         type: string
+                        x-kubernetes-validations:
+                        - message: client_secret is no longer supported; use falconSecret
+                            (falcon-client-secret) instead
+                          optionalOldSelf: true
+                          rule: self == '' || (oldSelf.hasValue() && oldSelf.value()
+                            == self)
                       cloud_region:
                         default: autodiscover
                         description: Cloud Region defines CrowdStrike Falcon Cloud

@@ -138,12 +138,11 @@ var _ = Describe("FalconDeployment FalconClusterGuard ownership", func() {
 		expectSuccess(fd)
 	})
 
-	It("passes the FalconClusterGuard only the non-secret API settings and the falconSecret", func() {
-		const inlineSecret = "inline-client-secret-value"
+	It("passes the FalconClusterGuard the API settings and the falconSecret", func() {
 		fd := newFalconDeployment("fd-no-secrets", true)
 		fd.Spec.FalconAPI = &falconv1alpha1.FalconAPI{
-			CloudRegion: "us-2", ClientId: "inline-client-id-value", ClientSecret: inlineSecret,
-			CID: ptr.To("11111111111111111111111111111111-11"),
+			CloudRegion: "us-2",
+			CID:         ptr.To("11111111111111111111111111111111-11"),
 		}
 		fd.Spec.FalconClusterGuard.Falcon.Trace = "debug"
 		Expect(k8sClient.Update(ctx, fd)).To(Succeed())
@@ -171,8 +170,8 @@ var _ = Describe("FalconDeployment FalconClusterGuard ownership", func() {
 
 		stored, err := json.Marshal(fcg.Spec)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(string(stored)).NotTo(ContainSubstring("inline-client-id-value"))
-		Expect(string(stored)).NotTo(ContainSubstring(inlineSecret))
+		Expect(string(stored)).NotTo(ContainSubstring("secret-client-id"))
+		Expect(string(stored)).NotTo(ContainSubstring("secret-client-secret"))
 	})
 
 	It("updates the FalconClusterGuard it controls", func() {

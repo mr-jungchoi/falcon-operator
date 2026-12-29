@@ -42,7 +42,7 @@ type FalconContainerReconciler struct {
 	Recorder        events.EventRecorder
 	reconcileObject func(client.Object)
 	tracker         sensorversion.Tracker
-	deprecations    k8sutils.DeprecationWarner
+	deprecations    k8sutils.DeprecationReporter
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -119,9 +119,11 @@ func (r *FalconContainerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 
 	// Must run before injectFalconSecretData, which overwrites these fields with the falconSecret values.
-	r.deprecations.Warn(r.Recorder, falconContainer, append(
+	if err := r.deprecations.Check(ctx, r.Client, log, r.Recorder, falconContainer, &falconContainer.Status.Conditions, append(
 		k8sutils.InlineSecretFields(falconContainer.Spec.FalconAPI, &falconContainer.Spec.Falcon),
-		k8sutils.AITapInlineSecretFields(falconContainer.Spec.Injector.AITap)...))
+		k8sutils.AITapInlineSecretFields(falconContainer.Spec.Injector.AITap)...)); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	if len(falconContainer.Status.Conditions) == 0 {
 		err := r.StatusUpdate(ctx, req, log, falconContainer, falconv1alpha1.ConditionPending,

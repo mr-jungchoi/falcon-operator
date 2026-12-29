@@ -1,22 +1,25 @@
 package common
 
 import (
+	"context"
+	"fmt"
 	"strings"
 	"sync"
 
 	"github.com/crowdstrike/falcon-operator/api/falcon/v1alpha1"
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 const (
-	// DeprecatedInlineValueReason is the reason of the Warning event emitted for values set directly in the resource spec.
-	DeprecatedInlineValueReason = "DeprecatedInlineValue"
-
 	deprecationAction = "Reconcile"
 
 	// AITapTokenField is the path of the AI-DR collector token, which has useExistingSecret as its replacement instead of falconSecret.
@@ -51,7 +54,7 @@ func AITapInlineSecretFields(aitap v1alpha1.AITapSpec) []string {
 }
 
 // FalconDeploymentInlineSecretFields returns the paths of the credentials set anywhere in a FalconDeployment spec: its
-// own falcon_api and the specs it passes to the resources it creates. Those resources do not warn themselves, since
+// own falcon_api and the specs it passes to the resources it creates. Those resources do not report themselves, since
 // the user wrote the values here.
 func FalconDeploymentInlineSecretFields(spec *v1alpha1.FalconDeploymentSpec) []string {
 	fields := InlineSecretFields(spec.FalconAPI, nil)
@@ -72,52 +75,143 @@ func FalconDeploymentInlineSecretFields(spec *v1alpha1.FalconDeploymentSpec) []s
 	return fields
 }
 
-// DeprecationWarner emits a Warning event for credential fields set directly in a resource spec. The zero value is ready
-// to use. Each reconciler owns one, so a warning is emitted once per object generation rather than on every requeue,
-// and again when the user edits the spec.
-type DeprecationWarner struct {
-	mu     sync.Mutex
-	warned map[types.UID]int64
+// DeprecatedFieldsError reports credential fields that a resource still sets but no longer supports. It carries only the
+// field paths, never their values.
+type DeprecatedFieldsError struct {
+	// Fields are the paths of the fields that are set.
+	Fields []string
+	// Message names every field and its replacement.
+	Message string
 }
 
-// Warn emits one Warning event on obj naming the deprecated fields, unless it already did for this generation of obj.
-// It does nothing when the recorder is nil, no fields are set, or obj is controlled by a FalconDeployment, which
-// warns about its own spec instead.
-func (w *DeprecationWarner) Warn(recorder events.EventRecorder, obj client.Object, fields []string) {
-	if recorder == nil || len(fields) == 0 || isControlledByFalconDeployment(obj) {
-		return
+func (e *DeprecatedFieldsError) Error() string { return e.Message }
+
+// DeprecationReporter turns credential fields set directly in a resource spec into an error that stops reconciliation,
+// and into a Warning event and a log entry. The zero value is ready to use. Each reconciler owns one, so the event and
+// the log entry are written once per object generation rather than on every reconcile, and again when the user edits the
+// spec.
+type DeprecationReporter struct {
+	mu       sync.Mutex
+	reported map[types.UID]int64
+}
+
+// Report returns a DeprecatedFieldsError naming fields, or nil when there is nothing to report: no field is set, obj is
+// being deleted so that it can still be finalized, or obj is controlled by a FalconDeployment, which reports its own spec
+// instead. When it returns an error it also emits one Warning event on obj and logs the error, unless it already did
+// for this generation of obj. A nil recorder skips the event.
+func (r *DeprecationReporter) Report(log logr.Logger, recorder events.EventRecorder, obj client.Object, fields []string) *DeprecatedFieldsError {
+	if len(fields) == 0 || obj.GetDeletionTimestamp() != nil || isControlledByFalconDeployment(obj) {
+		return nil
 	}
 
-	w.mu.Lock()
-	if gen, ok := w.warned[obj.GetUID()]; ok && gen == obj.GetGeneration() {
-		w.mu.Unlock()
-		return
-	}
-	if w.warned == nil {
-		w.warned = make(map[types.UID]int64)
-	}
-	w.warned[obj.GetUID()] = obj.GetGeneration()
-	w.mu.Unlock()
+	err := &DeprecatedFieldsError{Fields: fields, Message: deprecatedFieldsMessage(fields)}
 
-	var replacements []string
-	var legacy, aitap []string
+	r.mu.Lock()
+	gen, seen := r.reported[obj.GetUID()]
+	if seen && gen == obj.GetGeneration() {
+		r.mu.Unlock()
+		return err
+	}
+	if r.reported == nil {
+		r.reported = make(map[types.UID]int64)
+	}
+	r.reported[obj.GetUID()] = obj.GetGeneration()
+	r.mu.Unlock()
+
+	log.Error(err, "Reconciliation stopped until the unsupported fields are removed", "fields", fields)
+	if recorder != nil {
+		recorder.Eventf(obj, nil, corev1.EventTypeWarning, v1alpha1.ReasonDeprecatedField, deprecationAction, "%s", err.Message)
+	}
+	return err
+}
+
+func deprecatedFieldsMessage(fields []string) string {
+	var legacy, aitap bool
 	for _, f := range fields {
 		if strings.HasSuffix(f, ".aidrCollectorApiToken") {
-			aitap = append(aitap, f)
+			aitap = true
 		} else {
-			legacy = append(legacy, f)
+			legacy = true
 		}
 	}
-	if len(legacy) > 0 {
+	var replacements []string
+	if legacy {
 		replacements = append(replacements, "falconSecret")
 	}
-	if len(aitap) > 0 {
+	if aitap {
 		replacements = append(replacements, "aitap.useExistingSecret with aitap.aidrSecretName")
 	}
 
-	recorder.Eventf(obj, nil, corev1.EventTypeWarning, DeprecatedInlineValueReason, deprecationAction,
-		"%s set in the resource will be deprecated in the next release; use %s instead",
-		strings.Join(fields, ", "), strings.Join(replacements, " and "))
+	noun, verb := "field", "is"
+	if len(fields) > 1 {
+		noun, verb = "fields", "are"
+	}
+	return fmt.Sprintf("%s %s no longer supported; use %s instead. Remove the %s to resume reconciliation.",
+		strings.Join(fields, ", "), verb, strings.Join(replacements, " and "), noun)
+}
+
+// Check stops the reconciliation of obj while it sets fields it no longer supports. Call it right after reading obj
+// and before injecting falconSecret values, which overwrite the same fields in memory. conditions must point at the
+// conditions of obj.
+//
+// When fields is not empty and obj is neither being deleted nor controlled by a FalconDeployment, Check records the
+// Failed condition on obj, emits the event, logs the error, and returns it as a terminal error: the caller must return
+// it without touching any workload. Otherwise it returns nil, after removing a Failed condition left by an earlier
+// pass once the fields are gone, so the condition does not outlive them. obj is re-fetched when a condition is written.
+func (r *DeprecationReporter) Check(ctx context.Context, c client.Client, log logr.Logger, recorder events.EventRecorder, obj client.Object, conditions *[]metav1.Condition, fields []string) error {
+	report := r.Report(log, recorder, obj, fields)
+	if report == nil {
+		if len(fields) == 0 {
+			return clearDeprecatedFieldsCondition(ctx, c, obj, conditions)
+		}
+		return nil
+	}
+
+	if err := setDeprecatedFieldsCondition(ctx, c, obj, conditions, report); err != nil {
+		return err
+	}
+	return reconcile.TerminalError(report)
+}
+
+func setDeprecatedFieldsCondition(ctx context.Context, c client.Client, obj client.Object, conditions *[]metav1.Condition, report *DeprecatedFieldsError) error {
+	want := metav1.Condition{
+		Type:    v1alpha1.ConditionFailed,
+		Status:  metav1.ConditionFalse,
+		Reason:  v1alpha1.ReasonDeprecatedField,
+		Message: report.Message,
+	}
+	if cur := meta.FindStatusCondition(*conditions, want.Type); cur != nil && cur.Status == want.Status &&
+		cur.Reason == want.Reason && cur.Message == want.Message && cur.ObservedGeneration == obj.GetGeneration() {
+		return nil
+	}
+
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+			return err
+		}
+		want.ObservedGeneration = obj.GetGeneration()
+		meta.SetStatusCondition(conditions, want)
+		return c.Status().Update(ctx, obj)
+	})
+}
+
+// clearDeprecatedFieldsCondition removes the Failed condition of obj if setDeprecatedFieldsCondition wrote it. A Failed
+// condition with another reason is left alone.
+func clearDeprecatedFieldsCondition(ctx context.Context, c client.Client, obj client.Object, conditions *[]metav1.Condition) error {
+	if cur := meta.FindStatusCondition(*conditions, v1alpha1.ConditionFailed); cur == nil || cur.Reason != v1alpha1.ReasonDeprecatedField {
+		return nil
+	}
+
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+			return err
+		}
+		if cur := meta.FindStatusCondition(*conditions, v1alpha1.ConditionFailed); cur == nil || cur.Reason != v1alpha1.ReasonDeprecatedField {
+			return nil
+		}
+		meta.RemoveStatusCondition(conditions, v1alpha1.ConditionFailed)
+		return c.Status().Update(ctx, obj)
+	})
 }
 
 func isControlledByFalconDeployment(obj client.Object) bool {

@@ -39,13 +39,14 @@ type FalconDeploymentReconciler struct {
 	OpenShift bool
 	Recorder  events.EventRecorder
 
-	deprecations k8sutils.DeprecationWarner
+	deprecations k8sutils.DeprecationReporter
 }
 
-// warnDeprecatedFields warns about credentials stored in the FalconDeployment spec, including the specs it passes to
-// the resources it creates, which do not warn themselves. It must see the spec as read from the API server.
-func (r *FalconDeploymentReconciler) warnDeprecatedFields(fd *falconv1alpha1.FalconDeployment) {
-	r.deprecations.Warn(r.Recorder, fd, k8sutils.FalconDeploymentInlineSecretFields(&fd.Spec))
+// checkDeprecatedFields stops the reconciliation while the FalconDeployment spec, including the specs it passes to the
+// resources it creates, sets credentials that are no longer supported. Those resources do not report themselves. It must
+// see the spec as read from the API server.
+func (r *FalconDeploymentReconciler) checkDeprecatedFields(ctx context.Context, log logr.Logger, fd *falconv1alpha1.FalconDeployment) error {
+	return r.deprecations.Check(ctx, r.Client, log, r.Recorder, fd, &fd.Status.Conditions, k8sutils.FalconDeploymentInlineSecretFields(&fd.Spec))
 }
 
 //+kubebuilder:rbac:groups=falcon.crowdstrike.com,resources=falcondeployments,verbs=get;list;watch;create;update;patch;delete
@@ -96,7 +97,9 @@ func (r *FalconDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
-	r.warnDeprecatedFields(falconDeployment)
+	if err := r.checkDeprecatedFields(ctx, log, falconDeployment); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	// Let's just set the status as Unknown when no status is available
 	if len(falconDeployment.Status.Conditions) == 0 {

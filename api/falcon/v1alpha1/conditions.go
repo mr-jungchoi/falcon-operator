@@ -38,6 +38,7 @@ const (
 	ReasonDiscovered              string = "Discovered"
 	ReasonConflict                string = "Conflict"
 	ReasonCertManagerNotInstalled string = "CertManagerNotInstalled"
+	ReasonDeprecatedField         string = "DeprecatedFieldSet"
 )
 
 // FalconCRStatus defines the observed state common to all Falcon custom resources.

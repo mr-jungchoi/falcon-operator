@@ -7,6 +7,7 @@ import (
 
 	falconv1alpha1 "github.com/crowdstrike/falcon-operator/api/falcon/v1alpha1"
 	"github.com/crowdstrike/falcon-operator/internal/controller/common/sensorversion"
+	"github.com/crowdstrike/falcon-operator/internal/crdtest"
 	"github.com/go-logr/logr"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -14,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -89,6 +91,14 @@ var _ = Describe("FalconContainer AITap reconciliation", func() {
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      SidecarSensorName,
 					Namespace: testNamespace.Name,
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion:         falconv1alpha1.GroupVersion.String(),
+						Kind:               "FalconDeployment",
+						Name:               "deployment",
+						UID:                "5b0b6b43-0b0f-4f4e-9d2c-2f3d4b6f6a11",
+						Controller:         ptr.To(true),
+						BlockOwnerDeletion: ptr.To(true),
+					}},
 				},
 				Spec: falconv1alpha1.FalconContainerSpec{
 					InstallNamespace: testNamespace.Name,
@@ -109,7 +119,9 @@ var _ = Describe("FalconContainer AITap reconciliation", func() {
 				},
 			}
 
-			err = k8sClient.Create(ctx, falconContainer)
+			// The token is no longer accepted on a FalconContainer created through the API, but a FalconContainer that a
+			// FalconDeployment created before the upgrade still holds it and keeps reconciling.
+			err = crdtest.Seed(ctx, k8sClient, falconContainer)
 			Expect(err).To(Not(HaveOccurred()))
 
 			By("Reconciling the FalconContainer resource")
@@ -169,6 +181,14 @@ var _ = Describe("FalconContainer AITap reconciliation", func() {
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      SidecarSensorName,
 					Namespace: testNamespace.Name,
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion:         falconv1alpha1.GroupVersion.String(),
+						Kind:               "FalconDeployment",
+						Name:               "deployment",
+						UID:                "5b0b6b43-0b0f-4f4e-9d2c-2f3d4b6f6a11",
+						Controller:         ptr.To(true),
+						BlockOwnerDeletion: ptr.To(true),
+					}},
 				},
 				Spec: falconv1alpha1.FalconContainerSpec{
 					InstallNamespace: testNamespace.Name,
@@ -189,7 +209,9 @@ var _ = Describe("FalconContainer AITap reconciliation", func() {
 				},
 			}
 
-			err := k8sClient.Create(ctx, falconContainer)
+			// The token is no longer accepted on a FalconContainer created through the API, but a FalconContainer that a
+			// FalconDeployment created before the upgrade still holds it and keeps reconciling.
+			err := crdtest.Seed(ctx, k8sClient, falconContainer)
 			Expect(err).To(Not(HaveOccurred()))
 
 			By("Reconciling the FalconContainer resource")

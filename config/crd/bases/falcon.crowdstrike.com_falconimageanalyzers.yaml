@@ -65,13 +65,25 @@ spec:
                   client_id:
                     description: |-
                       Falcon OAuth2 API Client ID
-                      Will be deprecated in the next release; use falconSecret (falcon-client-id) instead.
+                      No longer supported; use falconSecret (falcon-client-id) instead.
                     type: string
+                    x-kubernetes-validations:
+                    - message: client_id is no longer supported; use falconSecret
+                        (falcon-client-id) instead
+                      optionalOldSelf: true
+                      rule: self == '' || (oldSelf.hasValue() && oldSelf.value() ==
+                        self)
                   client_secret:
                     description: |-
                       Falcon OAuth2 API Client Secret
-                      Will be deprecated in the next release; use falconSecret (falcon-client-secret) instead.
+                      No longer supported; use falconSecret (falcon-client-secret) instead.
                     type: string
+                    x-kubernetes-validations:
+                    - message: client_secret is no longer supported; use falconSecret
+                        (falcon-client-secret) instead
+                      optionalOldSelf: true
+                      rule: self == '' || (oldSelf.hasValue() && oldSelf.value() ==
+                        self)
                   cloud_region:
                     default: autodiscover
                     description: Cloud Region defines CrowdStrike Falcon Cloud Region
