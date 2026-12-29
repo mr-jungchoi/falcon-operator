@@ -26,8 +26,24 @@ const (
 	agentMaxConsumerThreads = "1"
 )
 
-func (r *FalconImageAnalyzerReconciler) reconcileConfigMap(ctx context.Context, req ctrl.Request, log logr.Logger, falconImageAnalyzer *falconv1alpha1.FalconImageAnalyzer) (bool, error) {
-	return r.reconcileGenericConfigMap(falconImageAnalyzer.Name+"-config", r.newConfigMap, ctx, req, log, falconImageAnalyzer)
+func (r *FalconImageAnalyzerReconciler) reconcileConfigMap(ctx context.Context, req ctrl.Request, log logr.Logger, falconImageAnalyzer *falconv1alpha1.FalconImageAnalyzer, cid string) (bool, error) {
+	return r.reconcileGenericConfigMap(falconImageAnalyzer.Name+"-config", func(ctx context.Context, name string, fia *falconv1alpha1.FalconImageAnalyzer) (*corev1.ConfigMap, error) {
+		return r.newConfigMap(ctx, name, fia, cid)
+	}, ctx, req, log, falconImageAnalyzer)
+}
+
+// resolveCID returns the CID from the falconSecret Secret or falcon_api.cid, and otherwise looks it up with the Falcon
+// API using the client from the Secret.
+func (r *FalconImageAnalyzerReconciler) resolveCID(ctx context.Context, falconImageAnalyzer *falconv1alpha1.FalconImageAnalyzer, secretData *k8sutils.FalconSecretData) (string, error) {
+	switch {
+	case secretData != nil && secretData.CID != nil:
+		return *secretData.CID, nil
+	case falconImageAnalyzer.Spec.FalconAPI != nil && falconImageAnalyzer.Spec.FalconAPI.CID != nil:
+		return *falconImageAnalyzer.Spec.FalconAPI.CID, nil
+	case falconImageAnalyzer.Spec.FalconAPI == nil:
+		return "", nil
+	}
+	return falcon_api.FalconCID(ctx, nil, secretData.APIConfig(falconImageAnalyzer.Spec.FalconAPI.CloudRegion, ""))
 }
 
 func (r *FalconImageAnalyzerReconciler) reconcileGenericConfigMap(name string, genFunc func(context.Context, string, *falconv1alpha1.FalconImageAnalyzer) (*corev1.ConfigMap, error), ctx context.Context, req ctrl.Request, log logr.Logger, falconImageAnalyzer *falconv1alpha1.FalconImageAnalyzer) (bool, error) {
@@ -52,6 +68,8 @@ func (r *FalconImageAnalyzerReconciler) reconcileGenericConfigMap(name string, g
 
 	if !reflect.DeepEqual(cm.Data, existingCM.Data) {
 		existingCM.Data = cm.Data
+		// Update names the kind in the condition it writes, so the object must carry its kind.
+		existingCM.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ConfigMap"))
 		if err := k8sutils.Update(r.Client, ctx, req, log, falconImageAnalyzer, &falconImageAnalyzer.Status, existingCM); err != nil {
 			return false, err
 		}
@@ -62,28 +80,14 @@ func (r *FalconImageAnalyzerReconciler) reconcileGenericConfigMap(name string, g
 
 }
 
-func (r *FalconImageAnalyzerReconciler) newConfigMap(ctx context.Context, name string, falconImageAnalyzer *falconv1alpha1.FalconImageAnalyzer) (*corev1.ConfigMap, error) {
-	var err error
+func (r *FalconImageAnalyzerReconciler) newConfigMap(ctx context.Context, name string, falconImageAnalyzer *falconv1alpha1.FalconImageAnalyzer, cid string) (*corev1.ConfigMap, error) {
 	data := map[string]string{}
-	cid := ""
 
 	// AGENT_HELM_VERSION must be set to >= 1.1.17 for latest IAR features
 	data["AGENT_HELM_VERSION"] = "1.1.17"
 
+	// The API client is read by the pod from the falconSecret Secret, so it is not written here.
 	if fa := falconImageAnalyzer.Spec.FalconAPI; fa != nil {
-		cid, err = falcon_api.FalconCID(ctx, fa.CID, fa.ApiConfig())
-		if err != nil {
-			return &corev1.ConfigMap{}, err
-		}
-
-		if fa.ClientId != "" {
-			data["AGENT_CLIENT_ID"] = fa.ClientId
-		}
-
-		if fa.ClientSecret != "" {
-			data["AGENT_CLIENT_SECRET"] = fa.ClientSecret
-		}
-
 		// cloud region is required
 		data["AGENT_REGION"] = falcon.Cloud(fa.CloudRegion).String()
 	}

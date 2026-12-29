@@ -44,4 +44,4 @@ maintainers:
     email: integrations@crowdstrike.com
 
 icon: https://raw.githubusercontent.com/CrowdStrike/falcon-helm/main/images/crowdstrike-logo.svg
-kubeVersion: ">1.24.0-0"
+kubeVersion: ">=1.33.0-0"

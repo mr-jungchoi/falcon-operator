@@ -104,10 +104,14 @@ spec:
                     pattern: ^[0-9a-fA-F]{32}-[0-9a-fA-F]{2}$
                     type: string
                   client_id:
-                    description: Falcon OAuth2 API Client ID
+                    description: |-
+                      Falcon OAuth2 API Client ID.
+                      No longer supported; set falcon-client-id in the falconSecret Secret instead.
                     type: string
                   client_secret:
-                    description: Falcon OAuth2 API Client Secret
+                    description: |-
+                      Falcon OAuth2 API Client Secret.
+                      No longer supported; set falcon-client-secret in the falconSecret Secret instead.
                     type: string
                   cloud_region:
                     default: autodiscover
@@ -123,6 +127,21 @@ spec:
                     - us-gov-2
                     type: string
                 type: object
+                x-kubernetes-validations:
+                - fieldPath: .client_id
+                  message: spec.falcon_api.client_id is no longer supported; set falcon-client-id
+                    in the falconSecret Secret instead
+                  optionalOldSelf: true
+                  rule: '!has(self.client_id) || size(self.client_id) == 0 || (oldSelf.hasValue()
+                    && has(oldSelf.value().client_id) && oldSelf.value().client_id
+                    == self.client_id)'
+                - fieldPath: .client_secret
+                  message: spec.falcon_api.client_secret is no longer supported; set
+                    falcon-client-secret in the falconSecret Secret instead
+                  optionalOldSelf: true
+                  rule: '!has(self.client_secret) || size(self.client_secret) == 0
+                    || (oldSelf.hasValue() && has(oldSelf.value().client_secret) &&
+                    oldSelf.value().client_secret == self.client_secret)'
               falconAdmission:
                 default: {}
                 description: Falcon Admission Controller Configuration
@@ -837,9 +856,9 @@ spec:
                         pattern: ^[0-9a-fA-F]{32}-[0-9a-fA-F]{2}$
                         type: string
                       provisioning_token:
-                        description: Installation token that prevents unauthorized
-                          hosts from being accidentally or maliciously added to your
-                          customer ID (CID).
+                        description: |-
+                          Installation token that prevents unauthorized hosts from being accidentally or maliciously added to your customer ID (CID).
+                          No longer supported; set falcon-provisioning-token in the falconSecret Secret instead.
                         pattern: ^[0-9a-fA-F]{8}$
                         type: string
                       tags:
@@ -860,6 +879,14 @@ spec:
                         - debug
                         type: string
                     type: object
+                    x-kubernetes-validations:
+                    - fieldPath: .provisioning_token
+                      message: spec.falcon.provisioning_token is no longer supported;
+                        set falcon-provisioning-token in the falconSecret Secret instead
+                      optionalOldSelf: true
+                      rule: '!has(self.provisioning_token) || size(self.provisioning_token)
+                        == 0 || (oldSelf.hasValue() && has(oldSelf.value().provisioning_token)
+                        && oldSelf.value().provisioning_token == self.provisioning_token)'
                   falcon_api:
                     description: |-
                       FalconAPI configures connection from your local Falcon operator to CrowdStrike Falcon platform.
@@ -874,10 +901,14 @@ spec:
                         pattern: ^[0-9a-fA-F]{32}-[0-9a-fA-F]{2}$
                         type: string
                       client_id:
-                        description: Falcon OAuth2 API Client ID
+                        description: |-
+                          Falcon OAuth2 API Client ID.
+                          No longer supported; set falcon-client-id in the falconSecret Secret instead.
                         type: string
                       client_secret:
-                        description: Falcon OAuth2 API Client Secret
+                        description: |-
+                          Falcon OAuth2 API Client Secret.
+                          No longer supported; set falcon-client-secret in the falconSecret Secret instead.
                         type: string
                       cloud_region:
                         default: autodiscover
@@ -893,27 +924,44 @@ spec:
                         - us-gov-2
                         type: string
                     type: object
+                    x-kubernetes-validations:
+                    - fieldPath: .client_id
+                      message: spec.falcon_api.client_id is no longer supported; set
+                        falcon-client-id in the falconSecret Secret instead
+                      optionalOldSelf: true
+                      rule: '!has(self.client_id) || size(self.client_id) == 0 ||
+                        (oldSelf.hasValue() && has(oldSelf.value().client_id) && oldSelf.value().client_id
+                        == self.client_id)'
+                    - fieldPath: .client_secret
+                      message: spec.falcon_api.client_secret is no longer supported;
+                        set falcon-client-secret in the falconSecret Secret instead
+                      optionalOldSelf: true
+                      rule: '!has(self.client_secret) || size(self.client_secret)
+                        == 0 || (oldSelf.hasValue() && has(oldSelf.value().client_secret)
+                        && oldSelf.value().client_secret == self.client_secret)'
                   falconSecret:
                     default:
                       enabled: false
                     description: |-
-                      FalconSecret config is used to inject k8s secrets with sensitive data for the FalconSensor and the FalconAPI.
-                      The following Falcon values are supported by k8s secret injection:
-                        falcon-cid
-                        falcon-provisioning-token
+                      FalconSecret names a Secret that you create in installNamespace. The operator and the pods read the Falcon
+                      credentials from it; the operator never copies them. The following keys are read from the Secret:
                         falcon-client-id
                         falcon-client-secret
+                        falcon-cid
+                        falcon-provisioning-token
                     properties:
                       enabled:
                         default: false
-                        description: Enable injecting sensitive Falcon values from
-                          existing k8s secret
+                        description: Enable reading the Falcon credentials from a
+                          Secret that you manage.
                         type: boolean
                       namespace:
-                        description: Namespace where the Falcon k8s secret is located.
+                        description: 'Deprecated: the Secret is always read from installNamespace.
+                          When set, it must equal installNamespace.'
                         type: string
                       secretName:
-                        description: SecretName of the existing Falcon k8s secret
+                        description: SecretName of the Secret in installNamespace
+                          that holds the Falcon credentials.
                         type: string
                     required:
                     - enabled
@@ -988,6 +1036,14 @@ spec:
                       Example: 6.31, 6.31.0, 6.31.0-1409, etc.'
                     type: string
                 type: object
+                x-kubernetes-validations:
+                - message: 'falconSecret.namespace must equal installNamespace: the
+                    Secret is read from installNamespace, so create it there and remove
+                    falconSecret.namespace'
+                  rule: '!has(self.falconSecret) || !has(self.falconSecret.enabled)
+                    || !self.falconSecret.enabled || !has(self.falconSecret.__namespace__)
+                    || size(self.falconSecret.__namespace__) == 0 || (has(self.installNamespace)
+                    && self.falconSecret.__namespace__ == self.installNamespace)'
               falconClusterGuard:
                 default: {}
                 description: Falcon Cluster Guard Configuration
@@ -1126,12 +1182,6 @@ spec:
                             enum:
                             - default
                             - metered
-                            type: string
-                          provisioning_token:
-                            description: |-
-                              Installation token that prevents unauthorized hosts from being accidentally or maliciously added to your customer ID (CID).
-                              Not replaced by the FalconSecret, which only sets the top-level provisioning token.
-                            pattern: ^[0-9a-fA-F]{8}$
                             type: string
                           tags:
                             description: |-
@@ -1787,12 +1837,6 @@ spec:
                         description: Falcon Customer ID (CID)
                         pattern: ^[0-9a-fA-F]{32}-[0-9a-fA-F]{2}$
                         type: string
-                      provisioning_token:
-                        description: Installation token that prevents unauthorized
-                          hosts from being accidentally or maliciously added to your
-                          customer ID (CID).
-                        pattern: ^[0-9a-fA-F]{8}$
-                        type: string
                       tags:
                         description: 'Sensor grouping tags are optional, user-defined
                           identifiers that can used to group and filter hosts. Allowed
@@ -1814,8 +1858,9 @@ spec:
                   falcon_api:
                     description: |-
                       FalconAPI configures connection from your local Falcon operator to CrowdStrike Falcon platform.
+                      The API client ID and secret are provided only through the falconSecret Secret.
 
-                      When configured, it will pull the sensor from registry.crowdstrike.com and deploy the appropriate sensor to the cluster.
+                      When falconSecret is enabled, it will pull the sensor from registry.crowdstrike.com and deploy the appropriate sensor to the cluster.
 
                       If using the API is not desired, the sensor can be manually configured by setting the Image field.
                     properties:
@@ -1823,12 +1868,6 @@ spec:
                         description: Falcon Customer ID (CID) Override (optional,
                           default is derived from the API Key pair)
                         pattern: ^[0-9a-fA-F]{32}-[0-9a-fA-F]{2}$
-                        type: string
-                      client_id:
-                        description: Falcon OAuth2 API Client ID
-                        type: string
-                      client_secret:
-                        description: Falcon OAuth2 API Client Secret
                         type: string
                       cloud_region:
                         default: autodiscover
@@ -1854,8 +1893,9 @@ spec:
                     default:
                       enabled: false
                     description: |-
-                      FalconSecret config is used to inject k8s secrets with sensitive data for the FalconAPI.
-                      The following Falcon values are supported by k8s secret injection:
+                      FalconSecret names a Secret that you create in installNamespace. It is the only way to provide the Falcon API
+                      client ID and secret and the provisioning token to FalconClusterGuard; none of them can be set in this resource.
+                      The following keys are read from the Secret:
                         falcon-client-id
                         falcon-client-secret
                         falcon-cid
@@ -1863,14 +1903,16 @@ spec:
                     properties:
                       enabled:
                         default: false
-                        description: Enable injecting sensitive Falcon values from
-                          existing k8s secret
+                        description: Enable reading the Falcon credentials from a
+                          Secret that you manage.
                         type: boolean
                       namespace:
-                        description: Namespace where the Falcon k8s secret is located.
+                        description: 'Deprecated: the Secret is always read from installNamespace.
+                          When set, it must equal installNamespace.'
                         type: string
                       secretName:
-                        description: SecretName of the existing Falcon k8s secret
+                        description: SecretName of the Secret in installNamespace
+                          that holds the Falcon credentials.
                         type: string
                     required:
                     - enabled
@@ -2482,12 +2524,6 @@ spec:
                             - default
                             - metered
                             type: string
-                          provisioning_token:
-                            description: |-
-                              Installation token that prevents unauthorized hosts from being accidentally or maliciously added to your customer ID (CID).
-                              Not replaced by the FalconSecret, which only sets the top-level provisioning token.
-                            pattern: ^[0-9a-fA-F]{8}$
-                            type: string
                           tags:
                             description: |-
                               Sensor grouping tags are optional, user-defined identifiers that can used to group and filter hosts. Allowed characters: all alphanumerics, '/', '-', and '_'.
@@ -2984,6 +3020,14 @@ spec:
                       starts with this version is used; the newest tag is used when it is not set. Ignored when the image is not discovered.
                     type: string
                 type: object
+                x-kubernetes-validations:
+                - message: 'falconSecret.namespace must equal installNamespace: the
+                    Secret is read from installNamespace, so create it there and remove
+                    falconSecret.namespace'
+                  rule: '!has(self.falconSecret) || !has(self.falconSecret.enabled)
+                    || !self.falconSecret.enabled || !has(self.falconSecret.__namespace__)
+                    || size(self.falconSecret.__namespace__) == 0 || (has(self.installNamespace)
+                    && self.falconSecret.__namespace__ == self.installNamespace)'
               falconContainerSensor:
                 default: {}
                 description: Falcon Container Sensor Configuration
@@ -3039,9 +3083,9 @@ spec:
                         pattern: ^[0-9a-fA-F]{32}-[0-9a-fA-F]{2}$
                         type: string
                       provisioning_token:
-                        description: Installation token that prevents unauthorized
-                          hosts from being accidentally or maliciously added to your
-                          customer ID (CID).
+                        description: |-
+                          Installation token that prevents unauthorized hosts from being accidentally or maliciously added to your customer ID (CID).
+                          No longer supported; set falcon-provisioning-token in the falconSecret Secret instead.
                         pattern: ^[0-9a-fA-F]{8}$
                         type: string
                       tags:
@@ -3062,6 +3106,14 @@ spec:
                         - debug
                         type: string
                     type: object
+                    x-kubernetes-validations:
+                    - fieldPath: .provisioning_token
+                      message: spec.falcon.provisioning_token is no longer supported;
+                        set falcon-provisioning-token in the falconSecret Secret instead
+                      optionalOldSelf: true
+                      rule: '!has(self.provisioning_token) || size(self.provisioning_token)
+                        == 0 || (oldSelf.hasValue() && has(oldSelf.value().provisioning_token)
+                        && oldSelf.value().provisioning_token == self.provisioning_token)'
                   falcon_api:
                     description: FalconAPI configures connection from your local Falcon
                       operator to CrowdStrike Falcon platform.
@@ -3072,10 +3124,14 @@ spec:
                         pattern: ^[0-9a-fA-F]{32}-[0-9a-fA-F]{2}$
                         type: string
                       client_id:
-                        description: Falcon OAuth2 API Client ID
+                        description: |-
+                          Falcon OAuth2 API Client ID.
+                          No longer supported; set falcon-client-id in the falconSecret Secret instead.
                         type: string
                       client_secret:
-                        description: Falcon OAuth2 API Client Secret
+                        description: |-
+                          Falcon OAuth2 API Client Secret.
+                          No longer supported; set falcon-client-secret in the falconSecret Secret instead.
                         type: string
                       cloud_region:
                         default: autodiscover
@@ -3091,27 +3147,44 @@ spec:
                         - us-gov-2
                         type: string
                     type: object
+                    x-kubernetes-validations:
+                    - fieldPath: .client_id
+                      message: spec.falcon_api.client_id is no longer supported; set
+                        falcon-client-id in the falconSecret Secret instead
+                      optionalOldSelf: true
+                      rule: '!has(self.client_id) || size(self.client_id) == 0 ||
+                        (oldSelf.hasValue() && has(oldSelf.value().client_id) && oldSelf.value().client_id
+                        == self.client_id)'
+                    - fieldPath: .client_secret
+                      message: spec.falcon_api.client_secret is no longer supported;
+                        set falcon-client-secret in the falconSecret Secret instead
+                      optionalOldSelf: true
+                      rule: '!has(self.client_secret) || size(self.client_secret)
+                        == 0 || (oldSelf.hasValue() && has(oldSelf.value().client_secret)
+                        && oldSelf.value().client_secret == self.client_secret)'
                   falconSecret:
                     default:
                       enabled: false
                     description: |-
-                      FalconSecret config is used to inject k8s secrets with sensitive data for the FalconSensor and the FalconAPI.
-                      The following Falcon values are supported by k8s secret injection:
-                        falcon-cid
-                        falcon-provisioning-token
+                      FalconSecret names a Secret that you create in installNamespace. The operator and the pods read the Falcon
+                      credentials from it; the operator never copies them. The following keys are read from the Secret:
                         falcon-client-id
                         falcon-client-secret
+                        falcon-cid
+                        falcon-provisioning-token
                     properties:
                       enabled:
                         default: false
-                        description: Enable injecting sensitive Falcon values from
-                          existing k8s secret
+                        description: Enable reading the Falcon credentials from a
+                          Secret that you manage.
                         type: boolean
                       namespace:
-                        description: Namespace where the Falcon k8s secret is located.
+                        description: 'Deprecated: the Secret is always read from installNamespace.
+                          When set, it must equal installNamespace.'
                         type: string
                       secretName:
-                        description: SecretName of the existing Falcon k8s secret
+                        description: SecretName of the Secret in installNamespace
+                          that holds the Falcon credentials.
                         type: string
                     required:
                     - enabled
@@ -3134,8 +3207,9 @@ spec:
                           functionality
                         properties:
                           aidrCollectorApiToken:
-                            description: AI-DR Collector API token for the Application
-                              Collector
+                            description: |-
+                              AI-DR Collector API token for the Application Collector.
+                              No longer supported; create the AI-DR Secret yourself and set useExistingSecret with aidrSecretName instead.
                             type: string
                           aidrCollectorBaseApiUrl:
                             description: AI-DR Collector Base API URL for the Application
@@ -3159,11 +3233,20 @@ spec:
                           useExistingSecret:
                             default: false
                             description: |-
-                              Use an existing AI-DR secret instead of having the operator create and manage it.
-                              When true, the operator assumes a secret with the configured name already exists in target
-                              namespaces and will not create or manage secrets.
+                              Read the AI-DR token from a Secret that you create in each target namespace, with the key
+                              ".collector-aidr-token". The operator does not create, copy, or manage the Secret. Set aidrSecretName to
+                              the name of your Secret.
                             type: boolean
                         type: object
+                        x-kubernetes-validations:
+                        - fieldPath: .aidrCollectorApiToken
+                          message: aidrCollectorApiToken is no longer supported; create
+                            the AI-DR Secret yourself and set useExistingSecret with
+                            aidrSecretName instead
+                          optionalOldSelf: true
+                          rule: '!has(self.aidrCollectorApiToken) || size(self.aidrCollectorApiToken)
+                            == 0 || (oldSelf.hasValue() && has(oldSelf.value().aidrCollectorApiToken)
+                            && oldSelf.value().aidrCollectorApiToken == self.aidrCollectorApiToken)'
                       alternateMountPath:
                         default: false
                         type: boolean
@@ -5506,6 +5589,14 @@ spec:
                       Image is set.
                     type: string
                 type: object
+                x-kubernetes-validations:
+                - message: 'falconSecret.namespace must equal installNamespace: the
+                    Secret is read from installNamespace, so create it there and remove
+                    falconSecret.namespace'
+                  rule: '!has(self.falconSecret) || !has(self.falconSecret.enabled)
+                    || !self.falconSecret.enabled || !has(self.falconSecret.__namespace__)
+                    || size(self.falconSecret.__namespace__) == 0 || (has(self.installNamespace)
+                    && self.falconSecret.__namespace__ == self.installNamespace)'
               falconImageAnalyzer:
                 default: {}
                 description: Falcon Image Analyzer Configuration
@@ -5522,10 +5613,14 @@ spec:
                         pattern: ^[0-9a-fA-F]{32}-[0-9a-fA-F]{2}$
                         type: string
                       client_id:
-                        description: Falcon OAuth2 API Client ID
+                        description: |-
+                          Falcon OAuth2 API Client ID.
+                          No longer supported; set falcon-client-id in the falconSecret Secret instead.
                         type: string
                       client_secret:
-                        description: Falcon OAuth2 API Client Secret
+                        description: |-
+                          Falcon OAuth2 API Client Secret.
+                          No longer supported; set falcon-client-secret in the falconSecret Secret instead.
                         type: string
                       cloud_region:
                         default: autodiscover
@@ -5541,26 +5636,43 @@ spec:
                         - us-gov-2
                         type: string
                     type: object
+                    x-kubernetes-validations:
+                    - fieldPath: .client_id
+                      message: spec.falcon_api.client_id is no longer supported; set
+                        falcon-client-id in the falconSecret Secret instead
+                      optionalOldSelf: true
+                      rule: '!has(self.client_id) || size(self.client_id) == 0 ||
+                        (oldSelf.hasValue() && has(oldSelf.value().client_id) && oldSelf.value().client_id
+                        == self.client_id)'
+                    - fieldPath: .client_secret
+                      message: spec.falcon_api.client_secret is no longer supported;
+                        set falcon-client-secret in the falconSecret Secret instead
+                      optionalOldSelf: true
+                      rule: '!has(self.client_secret) || size(self.client_secret)
+                        == 0 || (oldSelf.hasValue() && has(oldSelf.value().client_secret)
+                        && oldSelf.value().client_secret == self.client_secret)'
                   falconSecret:
                     default:
                       enabled: false
                     description: |-
-                      FalconSecret config is used to inject k8s secrets with sensitive data for the FalconAPI.
-                      The following Falcon values are supported by k8s secret injection:
-                        falcon-cid
+                      FalconSecret names a Secret that you create in installNamespace. The operator and the pods read the Falcon
+                      credentials from it; the operator never copies them. The following keys are read from the Secret:
                         falcon-client-id
                         falcon-client-secret
+                        falcon-cid
                     properties:
                       enabled:
                         default: false
-                        description: Enable injecting sensitive Falcon values from
-                          existing k8s secret
+                        description: Enable reading the Falcon credentials from a
+                          Secret that you manage.
                         type: boolean
                       namespace:
-                        description: Namespace where the Falcon k8s secret is located.
+                        description: 'Deprecated: the Secret is always read from installNamespace.
+                          When set, it must equal installNamespace.'
                         type: string
                       secretName:
-                        description: SecretName of the existing Falcon k8s secret
+                        description: SecretName of the Secret in installNamespace
+                          that holds the Falcon credentials.
                         type: string
                     required:
                     - enabled
@@ -6120,6 +6232,14 @@ spec:
                       6.31, 6.31.0, 6.31.0-1409, etc.'
                     type: string
                 type: object
+                x-kubernetes-validations:
+                - message: 'falconSecret.namespace must equal installNamespace: the
+                    Secret is read from installNamespace, so create it there and remove
+                    falconSecret.namespace'
+                  rule: '!has(self.falconSecret) || !has(self.falconSecret.enabled)
+                    || !self.falconSecret.enabled || !has(self.falconSecret.__namespace__)
+                    || size(self.falconSecret.__namespace__) == 0 || (has(self.installNamespace)
+                    && self.falconSecret.__namespace__ == self.installNamespace)'
               falconNodeSensor:
                 default: {}
                 description: Falcon Node Sensor Controller Configuration
@@ -6167,9 +6287,9 @@ spec:
                         - us-gov-2
                         type: string
                       provisioning_token:
-                        description: Installation token that prevents unauthorized
-                          hosts from being accidentally or maliciously added to your
-                          customer ID (CID).
+                        description: |-
+                          Installation token that prevents unauthorized hosts from being accidentally or maliciously added to your customer ID (CID).
+                          No longer supported; set falcon-provisioning-token in the falconSecret Secret instead.
                         pattern: ^[0-9a-fA-F]{8}$
                         type: string
                       tags:
@@ -6190,6 +6310,14 @@ spec:
                         - debug
                         type: string
                     type: object
+                    x-kubernetes-validations:
+                    - fieldPath: .provisioning_token
+                      message: spec.falcon.provisioning_token is no longer supported;
+                        set falcon-provisioning-token in the falconSecret Secret instead
+                      optionalOldSelf: true
+                      rule: '!has(self.provisioning_token) || size(self.provisioning_token)
+                        == 0 || (oldSelf.hasValue() && has(oldSelf.value().provisioning_token)
+                        && oldSelf.value().provisioning_token == self.provisioning_token)'
                   falcon_api:
                     description: |-
                       FalconAPI configures connection from your local Falcon operator to CrowdStrike Falcon platform.
@@ -6204,10 +6332,14 @@ spec:
                         pattern: ^[0-9a-fA-F]{32}-[0-9a-fA-F]{2}$
                         type: string
                       client_id:
-                        description: Falcon OAuth2 API Client ID
+                        description: |-
+                          Falcon OAuth2 API Client ID.
+                          No longer supported; set falcon-client-id in the falconSecret Secret instead.
                         type: string
                       client_secret:
-                        description: Falcon OAuth2 API Client Secret
+                        description: |-
+                          Falcon OAuth2 API Client Secret.
+                          No longer supported; set falcon-client-secret in the falconSecret Secret instead.
                         type: string
                       cloud_region:
                         default: autodiscover
@@ -6223,27 +6355,44 @@ spec:
                         - us-gov-2
                         type: string
                     type: object
+                    x-kubernetes-validations:
+                    - fieldPath: .client_id
+                      message: spec.falcon_api.client_id is no longer supported; set
+                        falcon-client-id in the falconSecret Secret instead
+                      optionalOldSelf: true
+                      rule: '!has(self.client_id) || size(self.client_id) == 0 ||
+                        (oldSelf.hasValue() && has(oldSelf.value().client_id) && oldSelf.value().client_id
+                        == self.client_id)'
+                    - fieldPath: .client_secret
+                      message: spec.falcon_api.client_secret is no longer supported;
+                        set falcon-client-secret in the falconSecret Secret instead
+                      optionalOldSelf: true
+                      rule: '!has(self.client_secret) || size(self.client_secret)
+                        == 0 || (oldSelf.hasValue() && has(oldSelf.value().client_secret)
+                        && oldSelf.value().client_secret == self.client_secret)'
                   falconSecret:
                     default:
                       enabled: false
                     description: |-
-                      FalconSecret config is used to inject k8s secrets with sensitive data for the FalconSensor and the FalconAPI.
-                      The following Falcon values are supported by k8s secret injection:
-                        falcon-cid
-                        falcon-provisioning-token
+                      FalconSecret names a Secret that you create in installNamespace. The operator and the pods read the Falcon
+                      credentials from it; the operator never copies them. The following keys are read from the Secret:
                         falcon-client-id
                         falcon-client-secret
+                        falcon-cid
+                        falcon-provisioning-token
                     properties:
                       enabled:
                         default: false
-                        description: Enable injecting sensitive Falcon values from
-                          existing k8s secret
+                        description: Enable reading the Falcon credentials from a
+                          Secret that you manage.
                         type: boolean
                       namespace:
-                        description: Namespace where the Falcon k8s secret is located.
+                        description: 'Deprecated: the Secret is always read from installNamespace.
+                          When set, it must equal installNamespace.'
                         type: string
                       secretName:
-                        description: SecretName of the existing Falcon k8s secret
+                        description: SecretName of the Secret in installNamespace
+                          that holds the Falcon credentials.
                         type: string
                     required:
                     - enabled
@@ -6755,27 +6904,38 @@ spec:
                         type: string
                     type: object
                 type: object
+                x-kubernetes-validations:
+                - message: 'falconSecret.namespace must equal installNamespace: the
+                    Secret is read from installNamespace, so create it there and remove
+                    falconSecret.namespace'
+                  rule: '!has(self.falconSecret) || !has(self.falconSecret.enabled)
+                    || !self.falconSecret.enabled || !has(self.falconSecret.__namespace__)
+                    || size(self.falconSecret.__namespace__) == 0 || (has(self.installNamespace)
+                    && self.falconSecret.__namespace__ == self.installNamespace)'
               falconSecret:
                 default:
                   enabled: false
                 description: |-
-                  FalconSecret config is used to inject k8s secrets with sensitive data for the FalconSensor and the FalconAPI.
-                  The following Falcon values are supported by k8s secret injection:
-                    falcon-cid
-                    falcon-provisioning-token
+                  FalconSecret names a Secret that you create in the installNamespace of each component you deploy, under the same
+                  name. The operator and the pods read the Falcon credentials from it; the operator never copies them. The following
+                  keys are read from the Secret:
                     falcon-client-id
                     falcon-client-secret
+                    falcon-cid
+                    falcon-provisioning-token
                 properties:
                   enabled:
                     default: false
-                    description: Enable injecting sensitive Falcon values from existing
-                      k8s secret
+                    description: Enable reading the Falcon credentials from a Secret
+                      that you manage.
                     type: boolean
                   namespace:
-                    description: Namespace where the Falcon k8s secret is located.
+                    description: 'Deprecated: the Secret is always read from installNamespace.
+                      When set, it must equal installNamespace.'
                     type: string
                   secretName:
-                    description: SecretName of the existing Falcon k8s secret
+                    description: SecretName of the Secret in installNamespace that
+                      holds the Falcon credentials.
                     type: string
                 required:
                 - enabled

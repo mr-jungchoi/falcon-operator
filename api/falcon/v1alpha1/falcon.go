@@ -2,6 +2,7 @@ package v1alpha1
 
 // CrowdStrike Falcon Sensor configuration settings.
 // +k8s:openapi-gen=true
+// +kubebuilder:validation:XValidation:rule="!has(self.provisioning_token) || size(self.provisioning_token) == 0 || (oldSelf.hasValue() && has(oldSelf.value().provisioning_token) && oldSelf.value().provisioning_token == self.provisioning_token)",optionalOldSelf=true,fieldPath=".provisioning_token",message="spec.falcon.provisioning_token is no longer supported; set falcon-provisioning-token in the falconSecret Secret instead"
 type FalconSensor struct {
 	// Falcon Customer ID (CID)
 	// +kubebuilder:validation:Pattern:="^[0-9a-fA-F]{32}-[0-9a-fA-F]{2}$"
@@ -29,6 +30,7 @@ type FalconSensor struct {
 	Billing string `json:"billing,omitempty"`
 
 	// Installation token that prevents unauthorized hosts from being accidentally or maliciously added to your customer ID (CID).
+	// No longer supported; set falcon-provisioning-token in the falconSecret Secret instead.
 	// +kubebuilder:validation:Pattern:="^[0-9a-fA-F]{8}$"
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="Provisioning Token",order=2
 	PToken string `json:"provisioning_token,omitempty"`

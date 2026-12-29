@@ -3,6 +3,7 @@ package falcon
 import (
 	"context"
 	"fmt"
+	"os"
 	"reflect"
 	"slices"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/crowdstrike/falcon-operator/internal/controller/assets"
 	k8sutils "github.com/crowdstrike/falcon-operator/internal/controller/common"
 	"github.com/crowdstrike/falcon-operator/internal/controller/common/sensorversion"
+	"github.com/crowdstrike/falcon-operator/internal/controller/secretwatch"
 	"github.com/crowdstrike/falcon-operator/pkg/common"
 	"github.com/crowdstrike/falcon-operator/pkg/k8s_utils"
 	"github.com/crowdstrike/falcon-operator/pkg/node"
@@ -28,8 +30,10 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	clog "sigs.k8s.io/controller-runtime/pkg/log"
@@ -38,21 +42,29 @@ import (
 // FalconNodeSensorReconciler reconciles a FalconNodeSensor object
 type FalconNodeSensorReconciler struct {
 	client.Client
-	Reader          client.Reader
-	Log             logr.Logger
-	Scheme          *runtime.Scheme
+	Reader   client.Reader
+	Log      logr.Logger
+	Scheme   *runtime.Scheme
+	Recorder events.EventRecorder
+	// SecretCache is a metadata-only cache of every Secret. When set, the controller reconciles a resource when the
+	// Secret named by its falconSecret is written.
+	SecretCache     cache.Cache
 	reconcileObject func(client.Object)
 	tracker         sensorversion.Tracker
+	unsupported     k8sutils.UnsupportedFieldsReporter
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *FalconNodeSensorReconciler) SetupWithManager(mgr ctrl.Manager, tracker sensorversion.Tracker) error {
-	nodeSensorController, err := ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&falconv1alpha1.FalconNodeSensor{}).
 		Owns(&corev1.ConfigMap{}).
 		Owns(&appsv1.DaemonSet{}).
-		Owns(&corev1.Secret{}).
-		Build(r)
+		Owns(&corev1.Secret{})
+	if r.SecretCache != nil {
+		b = b.WatchesRawSource(secretwatch.Source(r.SecretCache, secretwatch.NodeSensors(mgr.GetClient())))
+	}
+	nodeSensorController, err := b.Build(r)
 	if err != nil {
 		return err
 	}
@@ -76,6 +88,7 @@ func (r *FalconNodeSensorReconciler) GetK8sReader() client.Reader {
 
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete;deletecollection
 
+//+kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 //+kubebuilder:rbac:groups=falcon.crowdstrike.com,resources=falconnodesensors,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=falcon.crowdstrike.com,resources=falconnodesensors/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=falcon.crowdstrike.com,resources=falconnodesensors/finalizers,verbs=update
@@ -115,6 +128,18 @@ func (r *FalconNodeSensorReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 		// Error reading the object - requeue the request.
 		logger.Error(err, "Failed to get FalconNodeSensor")
+		return ctrl.Result{}, err
+	}
+
+	// A resource that is being deleted is finalized first and never stopped by a field or Secret problem, so deleting it
+	// always works. The field check below skips resources that are being deleted for the same reason.
+	if nodesensor.GetDeletionTimestamp() != nil {
+		return r.finalizeOnDelete(ctx, nodesensor, logger)
+	}
+
+	// Must run before the falconSecret Secret is read and before any workload is touched.
+	if err := r.unsupported.Check(ctx, r.Client, logger, r.Recorder, nodesensor, &nodesensor.Status.Conditions,
+		k8sutils.InlineSecretFields(nodesensor.Spec.FalconAPI, &nodesensor.Spec.Falcon.FalconSensor)); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -168,6 +193,23 @@ func (r *FalconNodeSensorReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 	}
 
+	// The Secret lives in installNamespace, which the user creates before the resource. It is read before the operator
+	// creates or changes anything, so a missing Secret never leaves a workload whose pods cannot start. The values are
+	// held in secretData for this reconcile only and never written to the resource.
+	secretData, stop, err := k8sutils.ResolveFalconSecret(ctx, r.Client, r.Reader, logger, r.Recorder, nodesensor,
+		&nodesensor.Status.Conditions, nodesensor.Spec.FalconSecret, nodesensor.Spec.InstallNamespace,
+		func(d *k8sutils.FalconSecretData) bool { return nodeNeedsAPI(nodesensor, d) })
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if stop {
+		return ctrl.Result{}, nil
+	}
+	var apiConfig *falcon.ApiConfig
+	if secretData != nil {
+		apiConfig = secretData.APIConfig(cloudRegionOf(nodesensor), "")
+	}
+
 	created, err := r.handleNamespace(ctx, nodesensor, logger)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -200,26 +242,22 @@ func (r *FalconNodeSensorReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 	}
 
-	if shouldTrackSensorVersions(nodesensor) {
-		apiConfig, apiConfigErr := nodesensor.Spec.FalconAPI.ApiConfigWithSecret(ctx, r.Reader, nodesensor.Spec.FalconSecret)
-		if apiConfigErr != nil {
-			return ctrl.Result{}, apiConfigErr
-		}
-
+	if shouldTrackSensorVersions(nodesensor) && apiConfig != nil {
 		getSensorVersion := sensorversion.NewFalconCloudQuery(falcon.NodeSensor, apiConfig)
 		r.tracker.Track(req.NamespacedName, getSensorVersion, r.reconcileObjectWithName, nodesensor.Spec.Node.Advanced.IsAutoUpdatingForced())
 	} else {
 		r.tracker.StopTracking(req.NamespacedName)
 	}
 
-	// Inject Falcon secrets before handling config map updates
-	if nodesensor.Spec.FalconSecret.Enabled {
-		if err = r.injectFalconSecretData(ctx, nodesensor, logger); err != nil {
-			return ctrl.Result{}, err
-		}
+	// A CID in the Secret is applied to a copy that only builds the configuration; the resource is never changed.
+	cfgSensor := nodesensor
+	if secretData != nil && secretData.CID != nil {
+		cfgSensor = nodesensor.DeepCopy()
+		cfgSensor.Spec.Falcon.CID = secretData.CID
+		cfgSensor.Spec.FalconAPI = nil
 	}
 
-	config, err := node.NewConfigCache(ctx, nodesensor)
+	config, err := node.NewConfigCache(ctx, cfgSensor, apiConfig)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -284,6 +322,7 @@ func (r *FalconNodeSensorReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	err = common.GetNamespacedObject(ctx, r.Client, r.Reader, types.NamespacedName{Name: nodesensor.Name, Namespace: nodesensor.Spec.InstallNamespace}, daemonset)
 	if err != nil && errors.IsNotFound(err) {
 		ds := assets.Daemonset(nodesensor.Name, image, serviceAccount, nodesensor)
+		k8sutils.ApplyFalconSecret(&ds.Spec.Template, secretData, k8sutils.SecretEnvProvisioningToken)
 
 		err := controllerutil.SetControllerReference(nodesensor, ds, r.Scheme)
 		if err != nil {
@@ -333,6 +372,7 @@ func (r *FalconNodeSensorReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		// Copy Daemonset for updates
 		dsUpdate := daemonset.DeepCopy()
 		dsTarget := assets.Daemonset(dsUpdate.Name, image, serviceAccount, nodesensor)
+		k8sutils.ApplyFalconSecret(&dsTarget.Spec.Template, secretData, k8sutils.SecretEnvProvisioningToken)
 
 		// Objects to check for updates to re-spin pods
 		containerUpdates := reconcileDaemonSetContainers(dsUpdate, dsTarget, image, logger)
@@ -343,13 +383,14 @@ func (r *FalconNodeSensorReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		allowlistUpdate := updateDaemonSetAllowlistLabel(dsUpdate, dsTarget, logger)
 		tolsUpdate, err := r.updateDaemonSetTolerations(ctx, dsUpdate, nodesensor, logger)
 		pullSecretUpdate := r.updateImagePullSecrets(dsUpdate, dsTarget, logger)
+		secretVersionUpdate := updateDaemonSetSecretVersion(dsUpdate, dsTarget, logger)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 
 		// Update the daemonset and re-spin pods with changes
 		if containerUpdates || containerEnvUpdates || tolsUpdate || affUpdate ||
-			volumeUpdates || pc || allowlistUpdate || pullSecretUpdate || updated {
+			volumeUpdates || pc || allowlistUpdate || pullSecretUpdate || secretVersionUpdate || updated {
 			err = r.Update(ctx, dsUpdate)
 			if err != nil {
 				err = r.conditionsUpdate(falconv1alpha1.ConditionDaemonSetReady,
@@ -406,50 +447,118 @@ func (r *FalconNodeSensorReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{Requeue: true}, err
 	}
 
-	// Check if the FalconNodeSensor instance is marked to be deleted, which is
-	// indicated by the deletion timestamp being set.
-	isDSMarkedToBeDeleted := nodesensor.GetDeletionTimestamp() != nil
-	if isDSMarkedToBeDeleted {
-		if controllerutil.ContainsFinalizer(nodesensor, common.FalconFinalizer) {
-			logger.Info("Successfully finalized daemonset")
-			// Allows the cleanup to be disabled by disableCleanup option
-			if !*nodesensor.Spec.Node.NodeCleanup {
-				// Run finalization logic for common.FalconFinalizer. If the
-				// finalization logic fails, don't remove the finalizer so
-				// that we can retry during the next reconciliation.
-				if err := r.finalizeDaemonset(ctx, image, serviceAccount, nodesensor, logger); err != nil {
-					return ctrl.Result{}, err
-				}
-			} else {
-				logger.Info("Skipping cleanup because it is disabled", "disableCleanup", *nodesensor.Spec.Node.NodeCleanup)
-			}
-
-			// Remove common.FalconFinalizer. Once all finalizers have been
-			// removed, the object will be deleted.
-			controllerutil.RemoveFinalizer(nodesensor, common.FalconFinalizer)
-			err := r.Update(ctx, nodesensor)
-			if err != nil {
-				return ctrl.Result{}, err
-			}
-			log.Info("Removing finalizer")
-
-		}
-		return ctrl.Result{}, nil
-	}
-
-	// Add finalizer for this CR
+	// Add finalizer for this CR. Only the finalizer is patched onto a fresh copy: the in-memory resource must never be
+	// sent back to the API server.
 	if !controllerutil.ContainsFinalizer(nodesensor, common.FalconFinalizer) {
 		controllerutil.AddFinalizer(nodesensor, common.FalconFinalizer)
-		err = r.Update(ctx, nodesensor)
+		err = r.patchNodeSensor(ctx, nodesensor, func(latest *falconv1alpha1.FalconNodeSensor) {
+			controllerutil.AddFinalizer(latest, common.FalconFinalizer)
+		})
 		if err != nil {
 			logger.Error(err, "Unable to update finalizer")
 			return ctrl.Result{}, err
 		}
 		log.Info("Adding finalizer")
-
 	}
 
 	return ctrl.Result{}, nil
+}
+
+// finalizeOnDelete runs the finalization of a FalconNodeSensor that is being deleted and removes its finalizer. It
+// needs neither the falconSecret Secret nor valid fields, so a resource that holds unsupported values or whose Secret is
+// gone still deletes. The image and service account come from the sensor DaemonSet, as the cleanup needs nothing else.
+func (r *FalconNodeSensorReconciler) finalizeOnDelete(ctx context.Context, nodesensor *falconv1alpha1.FalconNodeSensor, logger logr.Logger) (ctrl.Result, error) {
+	r.tracker.StopTracking(client.ObjectKeyFromObject(nodesensor))
+	if !controllerutil.ContainsFinalizer(nodesensor, common.FalconFinalizer) {
+		return ctrl.Result{}, nil
+	}
+
+	logger.Info("FalconNodeSensor is being deleted, running finalization logic")
+	if nodesensor.Spec.Node.NodeCleanup == nil || !*nodesensor.Spec.Node.NodeCleanup {
+		image, err := r.imageForCleanup(ctx, nodesensor)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.finalizeDaemonset(ctx, image, common.NodeServiceAccountName, nodesensor, logger); err != nil {
+			return ctrl.Result{}, err
+		}
+	} else {
+		logger.Info("Skipping cleanup because it is disabled", "disableCleanup", true)
+	}
+
+	err := r.patchNodeSensor(ctx, nodesensor, func(latest *falconv1alpha1.FalconNodeSensor) {
+		controllerutil.RemoveFinalizer(latest, common.FalconFinalizer)
+	})
+	if err != nil && !errors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
+	logger.Info("Removed finalizer")
+	return ctrl.Result{}, nil
+}
+
+// imageForCleanup returns the image of the existing sensor DaemonSet for the cleanup DaemonSet, falling back to the
+// image in the spec.
+func (r *FalconNodeSensorReconciler) imageForCleanup(ctx context.Context, nodesensor *falconv1alpha1.FalconNodeSensor) (string, error) {
+	ds := &appsv1.DaemonSet{}
+	err := common.GetNamespacedObject(ctx, r.Client, r.Reader, types.NamespacedName{Name: nodesensor.Name, Namespace: nodesensor.Spec.InstallNamespace}, ds)
+	if err == nil && len(ds.Spec.Template.Spec.Containers) > 0 {
+		return ds.Spec.Template.Spec.Containers[0].Image, nil
+	}
+	if err != nil && !errors.IsNotFound(err) {
+		return "", err
+	}
+	return nodesensor.Spec.Node.Image, nil
+}
+
+// patchNodeSensor applies mutate to a fresh copy of the FalconNodeSensor and patches only that change. The in-memory
+// nodesensor is never sent, so nothing read from the falconSecret Secret can be stored on the resource.
+func (r *FalconNodeSensorReconciler) patchNodeSensor(ctx context.Context, nodesensor *falconv1alpha1.FalconNodeSensor, mutate func(*falconv1alpha1.FalconNodeSensor)) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest := &falconv1alpha1.FalconNodeSensor{}
+		if err := r.Reader.Get(ctx, client.ObjectKeyFromObject(nodesensor), latest); err != nil {
+			return err
+		}
+		base := latest.DeepCopy()
+		mutate(latest)
+		return r.Patch(ctx, latest, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+	})
+}
+
+// updateDaemonSetSecretVersion makes the existing DaemonSet carry the Secret version annotation the target has, or
+// drops it when falconSecret is off.
+func updateDaemonSetSecretVersion(existing, target *appsv1.DaemonSet, logger logr.Logger) bool {
+	want, wanted := target.Spec.Template.Annotations[common.FalconSecretVersionAnnotation]
+	have, has := existing.Spec.Template.Annotations[common.FalconSecretVersionAnnotation]
+	if wanted == has && want == have {
+		return false
+	}
+	logger.Info("Updating FalconNodeSensor DaemonSet falconSecret version")
+	if !wanted {
+		delete(existing.Spec.Template.Annotations, common.FalconSecretVersionAnnotation)
+		return true
+	}
+	if existing.Spec.Template.Annotations == nil {
+		existing.Spec.Template.Annotations = map[string]string{}
+	}
+	existing.Spec.Template.Annotations[common.FalconSecretVersionAnnotation] = want
+	return true
+}
+
+// nodeNeedsAPI reports whether this reconcile must call the Falcon API: to look up the CID, or to find the image and
+// pull token when no image is set.
+func nodeNeedsAPI(nodesensor *falconv1alpha1.FalconNodeSensor, d *k8sutils.FalconSecretData) bool {
+	cidKnown := nodesensor.Spec.Falcon.CID != nil || (nodesensor.Spec.FalconAPI != nil && nodesensor.Spec.FalconAPI.CID != nil) || d.CID != nil
+	if !cidKnown {
+		return true
+	}
+	return nodesensor.Spec.Node.Image == "" && os.Getenv("RELATED_IMAGE_NODE_SENSOR") == ""
+}
+
+func cloudRegionOf(nodesensor *falconv1alpha1.FalconNodeSensor) string {
+	if nodesensor.Spec.FalconAPI != nil {
+		return nodesensor.Spec.FalconAPI.CloudRegion
+	}
+	return ""
 }
 
 // handleNamespace creates and updates the namespace
@@ -667,7 +776,9 @@ func (r *FalconNodeSensorReconciler) updateDaemonSetTolerations(ctx context.Cont
 		*tolerations = mergedTolerations
 		nodesensor.Spec.Node.Tolerations = &mergedTolerations
 
-		if err := r.Update(ctx, nodesensor); err != nil {
+		if err := r.patchNodeSensor(ctx, nodesensor, func(latest *falconv1alpha1.FalconNodeSensor) {
+			latest.Spec.Node.Tolerations = &mergedTolerations
+		}); err != nil {
 			logger.Error(err, "Failed to update FalconNodeSensor Tolerations")
 			return false, err
 		}
@@ -1158,10 +1269,4 @@ func (r *FalconNodeSensorReconciler) reconcileObjectWithName(ctx context.Context
 
 func shouldTrackSensorVersions(obj *falconv1alpha1.FalconNodeSensor) bool {
 	return obj.Spec.FalconAPI != nil && obj.Spec.Node.Advanced.IsAutoUpdating()
-}
-
-func (r *FalconNodeSensorReconciler) injectFalconSecretData(ctx context.Context, nodeSensor *falconv1alpha1.FalconNodeSensor, logger logr.Logger) error {
-	logger.Info("injecting Falcon secret data into Spec.Falcon and Spec.FalconAPI - sensitive manifest values will be overwritten with values in k8s secret")
-
-	return k8sutils.InjectFalconSecretData(ctx, r, nodeSensor)
 }

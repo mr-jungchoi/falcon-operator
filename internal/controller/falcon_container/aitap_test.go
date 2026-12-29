@@ -3,7 +3,6 @@ package falcon
 import (
 	"context"
 	"fmt"
-	"time"
 
 	falconv1alpha1 "github.com/crowdstrike/falcon-operator/api/falcon/v1alpha1"
 	"github.com/crowdstrike/falcon-operator/internal/controller/common/sensorversion"
@@ -14,297 +13,111 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 var _ = Describe("FalconContainer AITap reconciliation", func() {
-	Context("AITap secret creation", func() {
-		const SidecarSensorName = "test-aitap-sensor"
+	Context("AI-DR Secret supplied by the user", func() {
 		const SidecarSensorNamespace = "falcon-aitap-test"
 		namespaceCounter := 0
 		var testNamespace corev1.Namespace
-		var containerNamespacedName types.NamespacedName
 		var ctx context.Context
 
 		containerImage := "example.com/image:test"
 		falconCID := "1234567890ABCDEF1234567890ABCDEF-12"
-		aidrToken := "test-aidr-token-123"
+
+		newReconciler := func() (*FalconContainerReconciler, func()) {
+			tracker, cancel := sensorversion.NewTestTracker()
+			return &FalconContainerReconciler{Client: k8sClient, Reader: k8sReader, Scheme: k8sClient.Scheme(), tracker: tracker}, cancel
+		}
 
 		BeforeEach(func() {
 			ctx = context.Background()
 			namespaceCounter += 1
 			currentNamespaceString := fmt.Sprintf("%s-%d", SidecarSensorNamespace, namespaceCounter)
-			testNamespace = corev1.Namespace{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      currentNamespaceString,
-					Namespace: currentNamespaceString,
-				},
-			}
-
-			containerNamespacedName = types.NamespacedName{Name: SidecarSensorName, Namespace: currentNamespaceString}
-
-			By("Creating the Namespace to perform the tests")
-			err := k8sClient.Create(ctx, &testNamespace)
-			Expect(err).To(Not(HaveOccurred()))
+			testNamespace = corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: currentNamespaceString}}
+			Expect(k8sClient.Create(ctx, &testNamespace)).To(Succeed())
 		})
 
 		AfterEach(func() {
-			By("Cleaning up previously used Namespace and resources")
-
-			// Delete FalconContainer custom resource
-			falconContainerCR := &falconv1alpha1.FalconContainer{}
-			if err := k8sClient.Get(ctx, containerNamespacedName, falconContainerCR); err == nil {
-				Expect(k8sClient.Delete(ctx, falconContainerCR)).To(Succeed())
-
-				Eventually(func() bool {
-					falconContainerCR := &falconv1alpha1.FalconContainer{}
-					err := k8sClient.Get(ctx, containerNamespacedName, falconContainerCR)
-					return errors.IsNotFound(err)
-				}, 6*time.Second, 2*time.Second).Should(BeTrue())
-			}
-
 			_ = k8sClient.Delete(ctx, &testNamespace)
 		})
 
-		It("should create AITap AI-DR secret in specific namespaces", func() {
-			By("Creating additional namespaces for AITap deployment")
-			app1Namespace := corev1.Namespace{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "app1",
-				},
-			}
-			app2Namespace := corev1.Namespace{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "app2",
-				},
-			}
+		It("never creates or copies an AI-DR Secret", func() {
+			// Catches: the operator copying a credential into customer namespaces, which it no longer does.
+			app := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("aitap-app-%d", namespaceCounter)}}
+			Expect(k8sClient.Create(ctx, &app)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, &app) })
 
-			err := k8sClient.Create(ctx, &app1Namespace)
-			Expect(err).To(Not(HaveOccurred()))
-			err = k8sClient.Create(ctx, &app2Namespace)
-			Expect(err).To(Not(HaveOccurred()))
-
-			By("Creating FalconContainer with AITap configuration")
-			falconContainer := &falconv1alpha1.FalconContainer{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      SidecarSensorName,
-					Namespace: testNamespace.Name,
-				},
-				Spec: falconv1alpha1.FalconContainerSpec{
-					InstallNamespace: testNamespace.Name,
-					Falcon: falconv1alpha1.FalconSensor{
-						CID: &falconCID,
-					},
-					Image: &containerImage,
-					Registry: falconv1alpha1.RegistrySpec{
-						Type: "crowdstrike",
-					},
-					Injector: falconv1alpha1.FalconContainerInjectorSpec{
-						AITap: falconv1alpha1.AITapSpec{
-							AidrCollectorApiToken:   aidrToken,
-							AidrCollectorBaseApiUrl: "https://api.example.com",
-							Namespaces:              []string{"app1", "app2"},
-						},
-					},
-				},
-			}
-
-			err = k8sClient.Create(ctx, falconContainer)
-			Expect(err).To(Not(HaveOccurred()))
-
-			By("Reconciling the FalconContainer resource")
-			tracker, cancel := sensorversion.NewTestTracker()
-			defer cancel()
-
-			falconContainerReconciler := &FalconContainerReconciler{
-				Client:  k8sClient,
-				Reader:  k8sReader,
-				Scheme:  k8sClient.Scheme(),
-				tracker: tracker,
-			}
-
-			_, err = falconContainerReconciler.Reconcile(ctx, reconcile.Request{
-				NamespacedName: containerNamespacedName,
-			})
-			Expect(err).To(Not(HaveOccurred()))
-
-			secretName := "falcon-aitap-aidr-secret"
-
-			By("Verifying AITap secret does NOT exist in install namespace")
-			Consistently(func() bool {
-				secret := &corev1.Secret{}
-				err := k8sClient.Get(ctx, types.NamespacedName{
-					Name:      secretName,
-					Namespace: testNamespace.Name,
-				}, secret)
-				return errors.IsNotFound(err)
-			}, 3*time.Second, time.Second).Should(BeTrue(), "Secret should not be created in install namespace")
-
-			By("Verifying AITap secret exists in app1 namespace")
-			Eventually(func() error {
-				secret := &corev1.Secret{}
-				return k8sClient.Get(ctx, types.NamespacedName{
-					Name:      secretName,
-					Namespace: "app1",
-				}, secret)
-			}, 10*time.Second, time.Second).Should(Succeed())
-
-			By("Verifying AITap secret exists in app2 namespace")
-			Eventually(func() error {
-				secret := &corev1.Secret{}
-				return k8sClient.Get(ctx, types.NamespacedName{
-					Name:      secretName,
-					Namespace: "app2",
-				}, secret)
-			}, 10*time.Second, time.Second).Should(Succeed())
-
-			By("Cleaning up test namespaces")
-			_ = k8sClient.Delete(ctx, &app1Namespace)
-			_ = k8sClient.Delete(ctx, &app2Namespace)
-		})
-
-		It("should configure AITap environment variables in ConfigMap", func() {
-			By("Creating FalconContainer with AITap configuration including optional base URL")
-			falconContainer := &falconv1alpha1.FalconContainer{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      SidecarSensorName,
-					Namespace: testNamespace.Name,
-				},
-				Spec: falconv1alpha1.FalconContainerSpec{
-					InstallNamespace: testNamespace.Name,
-					Falcon: falconv1alpha1.FalconSensor{
-						CID: &falconCID,
-					},
-					Image: &containerImage,
-					Registry: falconv1alpha1.RegistrySpec{
-						Type: "crowdstrike",
-					},
-					Injector: falconv1alpha1.FalconContainerInjectorSpec{
-						AITap: falconv1alpha1.AITapSpec{
-							AidrCollectorApiToken:   aidrToken,
-							AidrCollectorBaseApiUrl: "https://custom-api.example.com",
-							Namespaces:              []string{"app1", "app2"},
-						},
-					},
-				},
-			}
-
-			err := k8sClient.Create(ctx, falconContainer)
-			Expect(err).To(Not(HaveOccurred()))
-
-			By("Reconciling the FalconContainer resource")
-			tracker, cancel := sensorversion.NewTestTracker()
-			defer cancel()
-
-			falconContainerReconciler := &FalconContainerReconciler{
-				Client:  k8sClient,
-				Reader:  k8sReader,
-				Scheme:  k8sClient.Scheme(),
-				tracker: tracker,
-			}
-
-			_, err = falconContainerReconciler.Reconcile(ctx, reconcile.Request{
-				NamespacedName: containerNamespacedName,
-			})
-			Expect(err).To(Not(HaveOccurred()))
-
-			By("Verifying ConfigMap contains AITap environment variables")
-			configMapName := "falcon-sidecar-injector-config"
-			Eventually(func() error {
-				configMap := &corev1.ConfigMap{}
-				err := k8sClient.Get(ctx, types.NamespacedName{
-					Name:      configMapName,
-					Namespace: testNamespace.Name,
-				}, configMap)
-				if err != nil {
-					return err
-				}
-
-				// Verify AITap environment variables
-				secretName := "falcon-aitap-aidr-secret"
-				if configMap.Data["FALCON_AITAP_AIDR_SECRET_NAME"] != secretName {
-					return fmt.Errorf("expected FALCON_AITAP_AIDR_SECRET_NAME=%s, got %s",
-						secretName, configMap.Data["FALCON_AITAP_AIDR_SECRET_NAME"])
-				}
-
-				if configMap.Data["FALCON_AITAP_AIDR_COLLECTOR_BASE_API_URL"] != "https://custom-api.example.com" {
-					return fmt.Errorf("expected FALCON_AITAP_AIDR_COLLECTOR_BASE_API_URL=https://custom-api.example.com, got %s",
-						configMap.Data["FALCON_AITAP_AIDR_COLLECTOR_BASE_API_URL"])
-				}
-
-				if configMap.Data["FALCON_AITAP_NAMESPACES"] != "app1,app2" {
-					return fmt.Errorf("expected FALCON_AITAP_NAMESPACES=app1,app2, got %s",
-						configMap.Data["FALCON_AITAP_NAMESPACES"])
-				}
-
-				return nil
-			}, 10*time.Second, time.Second).Should(Succeed())
-		})
-
-		It("should skip AITap secret creation when UseExistingSecret is enabled", func() {
-			ctx := context.Background()
-			testLog := logr.Discard()
-			falconContainer := &falconv1alpha1.FalconContainer{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-fc",
-					Namespace: testNamespace.Name,
-				},
+			fc := &falconv1alpha1.FalconContainer{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-fc", Namespace: testNamespace.Name},
 				Spec: falconv1alpha1.FalconContainerSpec{
 					InstallNamespace: testNamespace.Name,
 					Injector: falconv1alpha1.FalconContainerInjectorSpec{
 						AITap: falconv1alpha1.AITapSpec{
-							AidrCollectorApiToken:   "test-token-disabled",
 							AidrSecretName:          "externally-managed-secret",
 							AidrCollectorBaseApiUrl: "https://api.example.com",
-							Namespaces:              []string{"app1", "app2"},
+							Namespaces:              []string{app.Name},
 							UseExistingSecret:       true,
 						},
 					},
 				},
 			}
-
-			tracker, cancel := sensorversion.NewTestTracker()
+			r, cancel := newReconciler()
 			defer cancel()
 
-			falconContainerReconciler := &FalconContainerReconciler{
-				Client:  k8sClient,
-				Reader:  k8sReader,
-				Scheme:  k8sClient.Scheme(),
-				tracker: tracker,
-			}
-
-			// Reconcile AITap secrets
-			secretList, err := falconContainerReconciler.reconcileAITapSecrets(ctx, testLog, falconContainer)
+			missing, err := r.reconcileAITapSecrets(ctx, logr.Discard(), fc)
 			Expect(err).ToNot(HaveOccurred())
-			Expect(secretList.Items).To(BeEmpty(), "No secrets should be created when UseExistingSecret is true")
+			Expect(missing).To(Equal([]string{app.Name}), "the namespace without the user's Secret is reported by name")
 
-			// Verify no secrets were created in any namespace
-			secret := &corev1.Secret{}
-			err = k8sClient.Get(ctx, types.NamespacedName{
-				Name:      "externally-managed-secret",
-				Namespace: testNamespace.Name,
-			}, secret)
-			Expect(errors.IsNotFound(err)).To(BeTrue(), "Secret should not exist in install namespace")
+			err = k8sClient.Get(ctx, types.NamespacedName{Name: "externally-managed-secret", Namespace: app.Name}, &corev1.Secret{})
+			Expect(errors.IsNotFound(err)).To(BeTrue(), "the operator creates nothing")
 		})
 
-		It("should configure AITap environment variables in ConfigMap when UseExistingSecret is enabled", func() {
-			ctx := context.Background()
-			testLog := logr.Discard()
-			listenPort := int32(4433)
-			falconContainer := &falconv1alpha1.FalconContainer{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-fc-external",
-					Namespace: testNamespace.Name,
-				},
+		It("reports no missing namespace once the user created the Secret everywhere", func() {
+			app := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("aitap-ready-%d", namespaceCounter)}}
+			Expect(k8sClient.Create(ctx, &app)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, &app) })
+			Expect(k8sClient.Create(ctx, &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "aidr", Namespace: app.Name},
+				StringData: map[string]string{".collector-aidr-token": "fake-token-value"},
+			})).To(Succeed())
+
+			fc := &falconv1alpha1.FalconContainer{
 				Spec: falconv1alpha1.FalconContainerSpec{
 					InstallNamespace: testNamespace.Name,
-					Falcon: falconv1alpha1.FalconSensor{
-						CID: &falconCID,
+					Injector: falconv1alpha1.FalconContainerInjectorSpec{
+						AITap: falconv1alpha1.AITapSpec{
+							AidrSecretName: "aidr", AidrCollectorBaseApiUrl: "https://api.example.com",
+							Namespaces: []string{app.Name}, UseExistingSecret: true,
+						},
 					},
-					Image: &containerImage,
-					Registry: falconv1alpha1.RegistrySpec{
-						Type: "crowdstrike",
-					},
+				},
+			}
+			r, cancel := newReconciler()
+			defer cancel()
+			missing, err := r.reconcileAITapSecrets(ctx, logr.Discard(), fc)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(missing).To(BeEmpty())
+		})
+
+		It("does nothing when AITap is not configured", func() {
+			fc := &falconv1alpha1.FalconContainer{Spec: falconv1alpha1.FalconContainerSpec{InstallNamespace: testNamespace.Name}}
+			r, cancel := newReconciler()
+			defer cancel()
+			missing, err := r.reconcileAITapSecrets(ctx, logr.Discard(), fc)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(missing).To(BeEmpty())
+		})
+
+		It("configures the injector with the name of the user's Secret, not a value", func() {
+			listenPort := int32(4433)
+			fc := &falconv1alpha1.FalconContainer{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-fc-external", Namespace: testNamespace.Name},
+				Spec: falconv1alpha1.FalconContainerSpec{
+					InstallNamespace: testNamespace.Name,
+					Falcon:           falconv1alpha1.FalconSensor{CID: &falconCID},
+					Image:            &containerImage,
+					Registry:         falconv1alpha1.RegistrySpec{Type: "crowdstrike"},
 					Injector: falconv1alpha1.FalconContainerInjectorSpec{
 						ListenPort: &listenPort,
 						AITap: falconv1alpha1.AITapSpec{
@@ -316,27 +129,42 @@ var _ = Describe("FalconContainer AITap reconciliation", func() {
 					},
 				},
 			}
-
-			tracker, cancel := sensorversion.NewTestTracker()
+			r, cancel := newReconciler()
 			defer cancel()
-
-			falconContainerReconciler := &FalconContainerReconciler{
-				Client:  k8sClient,
-				Reader:  k8sReader,
-				Scheme:  k8sClient.Scheme(),
-				tracker: tracker,
-			}
-
-			configMap, err := falconContainerReconciler.newConfigMap(ctx, testLog, falconContainer)
+			cm, err := r.newConfigMap(ctx, logr.Discard(), fc, falconCID)
 			Expect(err).ToNot(HaveOccurred())
-
-			// Verify AITap environment variables are set even without token
-			Expect(configMap.Data).To(HaveKeyWithValue("FALCON_AITAP_AIDR_SECRET_NAME", "my-external-secret"))
-			Expect(configMap.Data).To(HaveKeyWithValue("FALCON_AITAP_AIDR_COLLECTOR_BASE_API_URL", "https://api.example.com"))
-			Expect(configMap.Data).To(HaveKeyWithValue("FALCON_AITAP_NAMESPACES", "ns1,ns2,ns3"))
+			Expect(cm.Data).To(HaveKeyWithValue("FALCON_AITAP_AIDR_SECRET_NAME", "my-external-secret"))
+			Expect(cm.Data).To(HaveKeyWithValue("FALCON_AITAP_AIDR_COLLECTOR_BASE_API_URL", "https://api.example.com"))
+			Expect(cm.Data).To(HaveKeyWithValue("FALCON_AITAP_NAMESPACES", "ns1,ns2,ns3"))
 		})
 
-		It("should return validation errors for invalid AITap configs", func() {
+		It("does not configure AITap for a token alone, which is no longer supported", func() {
+			// Catches: an inline token still switching AITap on and pointing the injector at a Secret nobody created.
+			listenPort := int32(4433)
+			fc := &falconv1alpha1.FalconContainer{
+				ObjectMeta: metav1.ObjectMeta{Name: "token-only", Namespace: testNamespace.Name},
+				Spec: falconv1alpha1.FalconContainerSpec{
+					InstallNamespace: testNamespace.Name,
+					Falcon:           falconv1alpha1.FalconSensor{CID: &falconCID},
+					Image:            &containerImage,
+					Registry:         falconv1alpha1.RegistrySpec{Type: "crowdstrike"},
+					Injector: falconv1alpha1.FalconContainerInjectorSpec{
+						ListenPort: &listenPort,
+						AITap:      falconv1alpha1.AITapSpec{AidrCollectorApiToken: "fake-token-value"},
+					},
+				},
+			}
+			r, cancel := newReconciler()
+			defer cancel()
+			cm, err := r.newConfigMap(ctx, logr.Discard(), fc, falconCID)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(cm.Data).NotTo(HaveKey("FALCON_AITAP_AIDR_SECRET_NAME"))
+			for _, v := range cm.Data {
+				Expect(v).NotTo(Equal("fake-token-value"))
+			}
+		})
+
+		It("returns validation errors for invalid AITap configs", func() {
 			cases := []struct {
 				name        string
 				aitap       falconv1alpha1.AITapSpec
@@ -345,7 +173,7 @@ var _ = Describe("FalconContainer AITap reconciliation", func() {
 				{
 					name: "namespaces and allNamespaces both set",
 					aitap: falconv1alpha1.AITapSpec{
-						AidrCollectorApiToken:   "token",
+						AidrSecretName: "s", UseExistingSecret: true,
 						AidrCollectorBaseApiUrl: "https://api.example.com",
 						Namespaces:              []string{"app1"},
 						AllNamespaces:           true,
@@ -355,18 +183,18 @@ var _ = Describe("FalconContainer AITap reconciliation", func() {
 				{
 					name: "aidrCollectorBaseApiUrl missing with namespaces set",
 					aitap: falconv1alpha1.AITapSpec{
-						AidrCollectorApiToken: "token",
-						Namespaces:            []string{"app1"},
+						AidrSecretName: "s", UseExistingSecret: true,
+						Namespaces: []string{"app1"},
 					},
 					expectedMsg: "'aidrCollectorBaseApiUrl' is required",
 				},
 				{
-					name: "aidrCollectorApiToken missing and useExistingSecret false",
+					name: "useExistingSecret false with namespaces set",
 					aitap: falconv1alpha1.AITapSpec{
 						AidrCollectorBaseApiUrl: "https://api.example.com",
 						Namespaces:              []string{"app1"},
 					},
-					expectedMsg: "'aidrCollectorApiToken' is required",
+					expectedMsg: "'useExistingSecret' with 'aidrSecretName' is required",
 				},
 				{
 					name: "useExistingSecret true but aidrSecretName empty",
@@ -378,65 +206,42 @@ var _ = Describe("FalconContainer AITap reconciliation", func() {
 					expectedMsg: "'aidrSecretName' is required when 'useExistingSecret' is true",
 				},
 			}
-
-			tracker, cancel := sensorversion.NewTestTracker()
+			r, cancel := newReconciler()
 			defer cancel()
-			r := &FalconContainerReconciler{
-				Client:  k8sClient,
-				Reader:  k8sReader,
-				Scheme:  k8sClient.Scheme(),
-				tracker: tracker,
-			}
-
 			for _, tc := range cases {
-				falconContainer := &falconv1alpha1.FalconContainer{
+				fc := &falconv1alpha1.FalconContainer{
 					Spec: falconv1alpha1.FalconContainerSpec{
 						InstallNamespace: testNamespace.Name,
-						Injector: falconv1alpha1.FalconContainerInjectorSpec{
-							AITap: tc.aitap,
-						},
+						Injector:         falconv1alpha1.FalconContainerInjectorSpec{AITap: tc.aitap},
 					},
 				}
-				_, err := r.reconcileAITapSecrets(context.Background(), logr.Discard(), falconContainer)
+				_, err := r.reconcileAITapSecrets(ctx, logr.Discard(), fc)
 				Expect(err).To(HaveOccurred(), tc.name)
 				Expect(err.Error()).To(ContainSubstring(tc.expectedMsg), tc.name)
 			}
 		})
 
-		It("should exclude install namespace and reserved namespaces from allNamespaces propagation", func() {
-			ctx := context.Background()
-
+		It("excludes the install namespace and reserved namespaces from allNamespaces", func() {
 			for _, name := range []string{"falcon-kac", "falcon-iar", "app1", "openshift-monitoring"} {
 				ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}
 				_ = k8sClient.Create(ctx, &ns)
 				nsCopy := ns
 				defer k8sClient.Delete(ctx, &nsCopy) //nolint:errcheck
 			}
-
-			falconContainer := &falconv1alpha1.FalconContainer{
+			fc := &falconv1alpha1.FalconContainer{
 				Spec: falconv1alpha1.FalconContainerSpec{
 					InstallNamespace: testNamespace.Name,
 					Injector: falconv1alpha1.FalconContainerInjectorSpec{
 						AITap: falconv1alpha1.AITapSpec{
-							AidrCollectorApiToken:   aidrToken,
-							AidrCollectorBaseApiUrl: "https://api.example.com",
-							AllNamespaces:           true,
+							AidrSecretName: "s", UseExistingSecret: true,
+							AidrCollectorBaseApiUrl: "https://api.example.com", AllNamespaces: true,
 						},
 					},
 				},
 			}
-
-			tracker, cancel := sensorversion.NewTestTracker()
+			r, cancel := newReconciler()
 			defer cancel()
-
-			r := &FalconContainerReconciler{
-				Client:  k8sClient,
-				Reader:  k8sReader,
-				Scheme:  k8sClient.Scheme(),
-				tracker: tracker,
-			}
-
-			namespaces, err := r.getAITapTargetNamespaces(ctx, logr.Discard(), falconContainer)
+			namespaces, err := r.getAITapTargetNamespaces(ctx, logr.Discard(), fc)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(namespaces).NotTo(ContainElement(testNamespace.Name))
 			Expect(namespaces).NotTo(ContainElement("falcon-system"))

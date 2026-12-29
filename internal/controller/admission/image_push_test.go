@@ -78,13 +78,13 @@ func TestImageUri_RelatedImage_ClientIdOnly_UsesRelatedImage(t *testing.T) {
 	assert.Equal(t, "bundled-image:latest", uri)
 }
 
-func TestImageUri_RelatedImage_WithCredentials_FallsThrough(t *testing.T) {
+func TestImageUri_RelatedImage_WithFalconSecretCredentials_FallsThrough(t *testing.T) {
 	require.NoError(t, os.Setenv("RELATED_IMAGE_ADMISSION_CONTROLLER", "bundled-image:latest"))
 	t.Cleanup(func() { os.Unsetenv("RELATED_IMAGE_ADMISSION_CONTROLLER") })
 
 	r := &FalconAdmissionReconciler{}
 	admission := &falconv1alpha1.FalconAdmission{}
-	admission.Spec.FalconAPI = &falconv1alpha1.FalconAPI{ClientId: "abc123", ClientSecret: "def456"}
+	admission.Spec.FalconSecret = falconv1alpha1.FalconSecret{Enabled: true, SecretName: "falcon-creds"}
 
 	// Should not return the bundled image; falls through to registry path which
 	// errors without a real client — that confirms it didn't short-circuit.
@@ -98,7 +98,7 @@ func TestRegistryUri_CrowdStrike_NoCredentials(t *testing.T) {
 	admission.Spec.Registry.Type = falconv1alpha1.RegistryTypeCrowdStrike
 
 	_, err := r.registryUri(context.Background(), admission)
-	assert.ErrorContains(t, err, "must be configured when using CrowdStrike registry")
+	assert.ErrorContains(t, err, "falconSecret must be enabled with a Secret in installNamespace when using the CrowdStrike registry")
 }
 
 func TestImageUri_RelatedImage_WithFalconSecret_FallsThrough(t *testing.T) {

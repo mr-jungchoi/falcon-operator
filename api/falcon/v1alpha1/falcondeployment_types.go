@@ -27,12 +27,13 @@ type FalconDeploymentSpec struct {
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="Registry Configuration for FalconAdmission, FalconImageanalyzer, and FalconContainer",order=2
 	Registry RegistrySpec `json:"registry,omitempty"`
 
-	// FalconSecret config is used to inject k8s secrets with sensitive data for the FalconSensor and the FalconAPI.
-	// The following Falcon values are supported by k8s secret injection:
-	//   falcon-cid
-	//   falcon-provisioning-token
+	// FalconSecret names a Secret that you create in the installNamespace of each component you deploy, under the same
+	// name. The operator and the pods read the Falcon credentials from it; the operator never copies them. The following
+	// keys are read from the Secret:
 	//   falcon-client-id
 	//   falcon-client-secret
+	//   falcon-cid
+	//   falcon-provisioning-token
 	// +kubebuilder:default={"enabled": false}
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="Falcon Platform Secrets Configuration",order=3
 	FalconSecret FalconSecret `json:"falconSecret,omitempty"`

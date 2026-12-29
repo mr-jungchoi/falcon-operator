@@ -22,6 +22,7 @@ const (
 // NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
 
 // FalconAdmissionSpec defines the desired state of FalconAdmission
+// +kubebuilder:validation:XValidation:rule="!has(self.falconSecret) || !has(self.falconSecret.enabled) || !self.falconSecret.enabled || !has(self.falconSecret.__namespace__) || size(self.falconSecret.__namespace__) == 0 || (has(self.installNamespace) && self.falconSecret.__namespace__ == self.installNamespace)",message="falconSecret.namespace must equal installNamespace: the Secret is read from installNamespace, so create it there and remove falconSecret.namespace"
 type FalconAdmissionSpec struct {
 	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
@@ -46,12 +47,12 @@ type FalconAdmissionSpec struct {
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="Falcon Platform API Configuration",order=2
 	FalconAPI *FalconAPI `json:"falcon_api,omitempty"`
 
-	// FalconSecret config is used to inject k8s secrets with sensitive data for the FalconSensor and the FalconAPI.
-	// The following Falcon values are supported by k8s secret injection:
-	//   falcon-cid
-	//   falcon-provisioning-token
+	// FalconSecret names a Secret that you create in installNamespace. The operator and the pods read the Falcon
+	// credentials from it; the operator never copies them. The following keys are read from the Secret:
 	//   falcon-client-id
 	//   falcon-client-secret
+	//   falcon-cid
+	//   falcon-provisioning-token
 	// +kubebuilder:default={"enabled": false}
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="Falcon Platform Secrets Configuration",order=7
 	FalconSecret FalconSecret `json:"falconSecret,omitempty"`

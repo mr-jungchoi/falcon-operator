@@ -53,13 +53,8 @@ func (ia *ImageAnalyzer) buildConfigMap() (*corev1.ConfigMap, error) {
 	// AGENT_HELM_VERSION must be >= 1.1.17 for latest IAR features
 	data["AGENT_HELM_VERSION"] = "1.1.17"
 
+	// The pod reads the Falcon API client from the falconSecret Secret, so it is not written here.
 	if ia.cfg.FalconAPI != nil {
-		if ia.cfg.FalconAPI.ClientId != "" {
-			data["AGENT_CLIENT_ID"] = ia.cfg.FalconAPI.ClientId
-		}
-		if ia.cfg.FalconAPI.ClientSecret != "" {
-			data["AGENT_CLIENT_SECRET"] = ia.cfg.FalconAPI.ClientSecret
-		}
 		data["AGENT_REGION"] = falcon.Cloud(ia.cfg.FalconAPI.CloudRegion).String()
 	}
 

@@ -38,6 +38,15 @@ const (
 	ReasonDiscovered              string = "Discovered"
 	ReasonConflict                string = "Conflict"
 	ReasonCertManagerNotInstalled string = "CertManagerNotInstalled"
+
+	// ReasonUnsupportedField is set when a resource still sets a field that is no longer supported.
+	ReasonUnsupportedField string = "UnsupportedField"
+	// ReasonFalconSecretNotFound is set when the Secret named by falconSecret does not exist.
+	ReasonFalconSecretNotFound string = "FalconSecretNotFound"
+	// ReasonFalconSecretInvalid is set when the Secret named by falconSecret lacks a required key.
+	ReasonFalconSecretInvalid string = "FalconSecretInvalid"
+	// ReasonFalconSecretNamespace is set when falconSecret.namespace is not the installNamespace.
+	ReasonFalconSecretNamespace string = "FalconSecretNamespace"
 )
 
 // FalconCRStatus defines the observed state common to all Falcon custom resources.

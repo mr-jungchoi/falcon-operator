@@ -230,30 +230,16 @@ var _ = Describe("FalconNodeSensor controller", func() {
 			}, 10*time.Second, time.Second).Should(Succeed())
 		})
 
-		It("should correctly handle and inject existing secrets into configmap", func() {
-			By("Creating test secrets")
+		It("should read credentials from a self-managed Secret in installNamespace without copying them", func() {
+			By("Creating the Secret in the installNamespace, as the user does before the resource")
 			clientId := "test-client-id"
 			clientSecret := "test-client-secret"
 			provisioningToken := "1a2b3c4d"
 			secretName := "falcon-secret"
-			testSecretNamespace := "falcon-secret"
-
-			falconSecretNamespace := corev1.Namespace{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      testSecretNamespace,
-					Namespace: testSecretNamespace,
-				},
-			}
-
-			err := k8sClient.Create(ctx, &falconSecretNamespace)
-			Expect(err).To(Not(HaveOccurred()))
 
 			testSecret := &corev1.Secret{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      secretName,
-					Namespace: testSecretNamespace,
-				},
-				Type: corev1.SecretTypeOpaque,
+				ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: sensorNamespacedName.Namespace},
+				Type:       corev1.SecretTypeOpaque,
 				StringData: map[string]string{
 					"falcon-client-id":          clientId,
 					"falcon-client-secret":      clientSecret,
@@ -261,43 +247,23 @@ var _ = Describe("FalconNodeSensor controller", func() {
 					"falcon-provisioning-token": provisioningToken,
 				},
 			}
-			err = k8sClient.Create(ctx, testSecret)
-			Expect(err).To(Not(HaveOccurred()))
+			Expect(k8sClient.Create(ctx, testSecret)).To(Succeed())
 
-			By("Creating the FalconNodeSensor CR with FalconSecret configured")
+			By("Creating the FalconNodeSensor CR with falconSecret configured")
 			cloudRegion := "us-1"
 			falconNode := &falconv1alpha1.FalconNodeSensor{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      NodeSensorName,
-					Namespace: sensorNamespacedName.Namespace,
-				},
+				ObjectMeta: metav1.ObjectMeta{Name: NodeSensorName, Namespace: sensorNamespacedName.Namespace},
 				Spec: falconv1alpha1.FalconNodeSensorSpec{
 					Falcon: falconv1alpha1.FalconUnified{
-						FalconSensor: falconv1alpha1.FalconSensor{
-							CID: &falconCID,
-						},
-						Cloud: cloudRegion,
+						FalconSensor: falconv1alpha1.FalconSensor{CID: &falconCID},
+						Cloud:        cloudRegion,
 					},
-					Node: falconv1alpha1.FalconNodeSensorConfig{
-						Image: "example.com/image:test",
-					},
-					FalconSecret: falconv1alpha1.FalconSecret{
-						Enabled:    true,
-						Namespace:  testSecretNamespace,
-						SecretName: secretName,
-					},
+					Node:             falconv1alpha1.FalconNodeSensorConfig{Image: "example.com/image:test"},
+					FalconSecret:     falconv1alpha1.FalconSecret{Enabled: true, SecretName: secretName},
 					InstallNamespace: sensorNamespacedName.Namespace,
 				},
 			}
-
-			err = k8sClient.Create(ctx, falconNode)
-			Expect(err).To(Not(HaveOccurred()))
-
-			By("Checking if the custom resource was successfully created")
-			Eventually(func() error {
-				falconNode := &falconv1alpha1.FalconNodeSensor{}
-				return k8sClient.Get(ctx, sensorNamespacedName, falconNode)
-			}, 6*time.Second, time.Second).Should(Succeed())
+			Expect(k8sClient.Create(ctx, falconNode)).To(Succeed())
 
 			By("Reconciling the custom resource created")
 			tracker, cancel := sensorversion.NewTestTracker()
@@ -312,22 +278,15 @@ var _ = Describe("FalconNodeSensor controller", func() {
 
 			// FalconNodeSensor needs to reconcile 5 times to complete all steps of the reconciler
 			for range 5 {
-				_, err = falconNodeSensorReconciler.Reconcile(ctx, reconcile.Request{
-					NamespacedName: sensorNamespacedName,
-				})
+				_, err := falconNodeSensorReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: sensorNamespacedName})
 				Expect(err).To(Not(HaveOccurred()))
 			}
 
-			By("Checking if Deployment was created with updated config map")
+			By("Checking the ConfigMap has no credential and the DaemonSet reads the Secret")
 			Eventually(func() error {
 				nodeSensorConfigMap := &corev1.ConfigMap{}
-				err = common.GetNamespacedObject(
-					ctx,
-					falconNodeSensorReconciler.Client,
-					falconNodeSensorReconciler.Reader,
-					types.NamespacedName{Name: NodeSensorName + "-config", Namespace: sensorNamespacedName.Namespace},
-					nodeSensorConfigMap,
-				)
+				err := common.GetNamespacedObject(ctx, falconNodeSensorReconciler.Client, falconNodeSensorReconciler.Reader,
+					types.NamespacedName{Name: NodeSensorName + "-config", Namespace: sensorNamespacedName.Namespace}, nodeSensorConfigMap)
 				if err != nil {
 					return fmt.Errorf("failed to get nodeSensor configmap: %w", err)
 				}
@@ -338,25 +297,30 @@ var _ = Describe("FalconNodeSensor controller", func() {
 					return fmt.Errorf("failed to get nodeSensor daemonset: %w", err)
 				}
 
-				// Check for environment variables with secret references
-				containers := nodeSensorDaemonSet.Spec.Template.Spec.Containers
-				if len(containers) == 0 {
-					return fmt.Errorf("no containers found in nodeSensor deployment")
-				}
-
 				expectedNodeSensorContainerName := "falcon-node-sensor"
 				Expect(nodeSensorDaemonSet).To(haveContainerNamed(expectedNodeSensorContainerName))
 				Expect(nodeSensorDaemonSet).To(haveContainerWithConfigMapEnvFrom(expectedNodeSensorContainerName, NodeSensorName+"-config"))
 				Expect(nodeSensorConfigMap.Data["FALCONCTL_OPT_CID"]).To(Equal(falconCID))
-				Expect(nodeSensorConfigMap.Data["FALCONCTL_OPT_PROVISIONING_TOKEN"]).To(Equal(provisioningToken))
+				Expect(nodeSensorConfigMap.Data).NotTo(HaveKey("FALCONCTL_OPT_PROVISIONING_TOKEN"))
 				Expect(nodeSensorConfigMap.Data["FALCONCTL_OPT_CLOUD"]).To(Equal(cloudRegion))
+				for _, v := range nodeSensorConfigMap.Data {
+					Expect(v).NotTo(Or(Equal(provisioningToken), Equal(clientSecret), Equal(clientId)))
+				}
 
+				var tokenRef *corev1.SecretKeySelector
+				for _, e := range nodeSensorDaemonSet.Spec.Template.Spec.Containers[0].Env {
+					if e.Name == "FALCONCTL_OPT_PROVISIONING_TOKEN" && e.ValueFrom != nil {
+						tokenRef = e.ValueFrom.SecretKeyRef
+					}
+				}
+				Expect(tokenRef).NotTo(BeNil())
+				Expect(tokenRef.Name).To(Equal(secretName))
+				Expect(tokenRef.Key).To(Equal("falcon-provisioning-token"))
 				return nil
 			}, 10*time.Second, time.Second).Should(Succeed())
 
 			By("Cleaning up the test specific resources")
-			err = k8sClient.Delete(ctx, testSecret)
-			Expect(err).To(Not(HaveOccurred()))
+			Expect(k8sClient.Delete(ctx, testSecret)).To(Succeed())
 		})
 
 		It("should add annotations to service account when configured", func() {

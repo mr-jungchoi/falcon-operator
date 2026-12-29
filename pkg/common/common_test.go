@@ -100,7 +100,7 @@ func TestMakeSensorEnvMap(t *testing.T) {
 	// Set sensor values from CRD
 	sensorConfig["FALCONCTL_OPT_APD"] = strconv.FormatBool(*falconSensor.APD)
 	sensorConfig["FALCONCTL_OPT_BILLING"] = falconSensor.Billing
-	sensorConfig["FALCONCTL_OPT_PROVISIONING_TOKEN"] = falconSensor.PToken
+	// The provisioning token is not written to the ConfigMap data: workloads read it from the falconSecret Secret.
 	sensorConfig["FALCONCTL_OPT_TAGS"] = strings.Join(falconSensor.Tags, ",")
 	sensorConfig["FALCONCTL_OPT_TRACE"] = falconSensor.Trace
 
@@ -117,6 +117,17 @@ func TestMakeSensorEnvMap(t *testing.T) {
 
 	if got := MakeSensorEnvMap(falconSensor.FalconSensor); !reflect.DeepEqual(got, sensorConfig) {
 		t.Errorf("MakeSensorEnvMap() = %v, want %v", got, sensorConfig)
+	}
+}
+
+func TestMakeSensorEnvMapOmitsProvisioningToken(t *testing.T) {
+	// Catches: a deprecated inline provisioning token still being copied into a ConfigMap.
+	got := MakeSensorEnvMap(falconv1alpha1.FalconSensor{PToken: "0123abcd", Trace: "debug"})
+	if _, ok := got["FALCONCTL_OPT_PROVISIONING_TOKEN"]; ok {
+		t.Errorf("MakeSensorEnvMap() must not emit the provisioning token, got %v", got)
+	}
+	if got["FALCONCTL_OPT_TRACE"] != "debug" {
+		t.Errorf("MakeSensorEnvMap() dropped other settings: %v", got)
 	}
 }
 
@@ -451,4 +462,31 @@ func TestConfigMapChecksum(t *testing.T) {
 			t.Errorf("expected stable checksum for empty ConfigMap, got %q and %q", a, b)
 		}
 	})
+}
+
+func TestProvisioningTokenEnvVar(t *testing.T) {
+	// Catches: copying the token value instead of referencing the Secret, or making the key required.
+	ev := ProvisioningTokenEnvVar("falcon-creds")
+	if ev.Name != "FALCONCTL_OPT_PROVISIONING_TOKEN" || ev.Value != "" || ev.ValueFrom == nil || ev.ValueFrom.SecretKeyRef == nil {
+		t.Fatalf("unexpected env var %+v", ev)
+	}
+	ref := ev.ValueFrom.SecretKeyRef
+	if ref.Name != "falcon-creds" || ref.Key != "falcon-provisioning-token" || ref.Optional == nil || !*ref.Optional {
+		t.Errorf("unexpected secretKeyRef %+v", ref)
+	}
+}
+
+func TestImageAnalyzerAPIEnvVars(t *testing.T) {
+	// Catches: wrong key mapping, or marking the API client optional.
+	got := ImageAnalyzerAPIEnvVars("falcon-creds")
+	want := map[string]string{"AGENT_CLIENT_ID": "falcon-client-id", "AGENT_CLIENT_SECRET": "falcon-client-secret"}
+	if len(got) != 2 {
+		t.Fatalf("got %d env vars", len(got))
+	}
+	for _, ev := range got {
+		ref := ev.ValueFrom.SecretKeyRef
+		if want[ev.Name] != ref.Key || ref.Name != "falcon-creds" || ref.Optional == nil || *ref.Optional || ev.Value != "" {
+			t.Errorf("unexpected %s: %+v", ev.Name, ev)
+		}
+	}
 }

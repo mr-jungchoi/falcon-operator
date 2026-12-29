@@ -65,19 +65,24 @@ func TestBuildConfigMap_KACNamespaceIsInstallNamespace(t *testing.T) {
 	}
 }
 
-func TestBuildConfigMap_FalconAPICredentials(t *testing.T) {
+func TestBuildConfigMap_NeverHoldsTheAPIClient(t *testing.T) {
+	// Catches: the API client ID and secret being written to the ConfigMap, even if a FalconAPI value carried them.
 	api := &falconv1alpha1.FalconAPI{
-		ClientId:     "client-id",
-		ClientSecret: "client-secret",
+		ClientId:     "client-id-value",
+		ClientSecret: "client-secret-value",
 		CloudRegion:  "us-1",
 	}
 	ia := newIAForConfigMap("", "ns", falconv1alpha1.FalconClusterGuardImageAnalyzerSpec{}, api)
 	cm, _ := ia.buildConfigMap()
-	if cm.Data["AGENT_CLIENT_ID"] != "client-id" {
-		t.Errorf("expected AGENT_CLIENT_ID=client-id, got %q", cm.Data["AGENT_CLIENT_ID"])
+	for _, k := range []string{"AGENT_CLIENT_ID", "AGENT_CLIENT_SECRET"} {
+		if _, ok := cm.Data[k]; ok {
+			t.Errorf("%s must not be in the ConfigMap: the pod reads it from the falconSecret Secret", k)
+		}
 	}
-	if cm.Data["AGENT_CLIENT_SECRET"] != "client-secret" {
-		t.Errorf("expected AGENT_CLIENT_SECRET=client-secret, got %q", cm.Data["AGENT_CLIENT_SECRET"])
+	for k, v := range cm.Data {
+		if v == "client-id-value" || v == "client-secret-value" {
+			t.Errorf("ConfigMap key %s holds a credential value", k)
+		}
 	}
 	if cm.Data["AGENT_REGION"] == "" {
 		t.Error("expected AGENT_REGION to be set")

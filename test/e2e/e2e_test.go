@@ -63,8 +63,7 @@ const (
 	metricsRoleBindingName          = "falcon-operator-metrics-binding"
 	serviceAccountName              = "falcon-operator-controller-manager"
 	metricsReaderRoleName           = "falcon-operator-metrics-reader"
-	falconSecretNamespace           = "falcon-secrets"
-	falconSecretName                = "falcon-secret"
+	falconSecretName                = "falcon-credentials"
 	shouldBeRunning                 = true
 	shouldBeTerminated              = false
 )
@@ -220,7 +219,6 @@ var _ = Describe("falcon", Ordered, func() {
 			kacConfig.namespace,        // falcon-kac
 			iarConfig.namespace,        // falcon-iar
 			fcgSidecarConfig.namespace, // falcon-container
-			falconSecretNamespace,      // falcon-secrets
 		}
 
 		for _, ns := range testNamespaces {
@@ -635,9 +633,7 @@ var _ = Describe("falcon", Ordered, func() {
 		It("should cleanup successfully", func() {
 			sidecarConfig.manageCrdInstance(crDelete, manifest)
 			sidecarConfig.validateRunningStatus(shouldBeTerminated)
-			secretConfig.deleteNamespace()
 			sidecarConfig.waitForNamespaceDeletion()
-			secretConfig.waitForNamespaceDeletion()
 		})
 	})
 
@@ -650,8 +646,8 @@ var _ = Describe("falcon", Ordered, func() {
 		manifest := "./config/samples/falcon_v1alpha1_falconcontainer-with-aitap.yaml"
 		It("should deploy successfully", func() {
 			updateManifestApiCreds(manifest)
-			updateManifestWithAITapToken(manifest)
 			updateManifestWithAITapBaseURL(manifest)
+			createAITapSecret("default")
 			sidecarConfig.manageCrdInstance(crApply, manifest)
 			sidecarConfig.validateRunningStatus(shouldBeRunning)
 			sidecarConfig.validateCrStatus()
@@ -742,11 +738,9 @@ var _ = Describe("falcon", Ordered, func() {
 			kacConfig.validateRunningStatus(shouldBeTerminated)
 			nodeConfig.validateRunningStatus(shouldBeTerminated)
 			iarConfig.validateRunningStatus(shouldBeTerminated)
-			secretConfig.deleteNamespace()
 			nodeConfig.waitForNamespaceDeletion()
 			kacConfig.waitForNamespaceDeletion()
 			iarConfig.waitForNamespaceDeletion()
-			secretConfig.waitForNamespaceDeletion()
 		})
 	})
 
@@ -821,9 +815,7 @@ var _ = Describe("falcon", Ordered, func() {
 			fcgConfig.validateRunningStatus(shouldBeTerminated)
 			fcgNodeConfig.validateRunningStatus(shouldBeTerminated)
 			fcgIarConfig.validateRunningStatus(shouldBeTerminated)
-			secretConfig.deleteNamespace()
 			fcgConfig.waitForNamespaceDeletion()
-			secretConfig.waitForNamespaceDeletion()
 		})
 	})
 
@@ -1483,11 +1475,12 @@ var _ = Describe("falcon", Ordered, func() {
 			kacConfig.validateWorkloadImage(Equal(bundledImage))
 		})
 
-		It("should use the bundled image when only client_id is set", func() {
+		It("should reject a client_id set in the resource, which is no longer supported", func() {
 			admission := newAdmission()
 			admission.Spec.FalconAPI = &falconv1alpha1.FalconAPI{ClientId: "e2e-client-id-only", CloudRegion: "us-1"}
-			Expect(applyManifest(admission, kacConfig.namespace)).To(Succeed())
-			kacConfig.validateWorkloadImage(Equal(bundledImage))
+			err := applyManifest(admission, kacConfig.namespace)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("is no longer supported; set falcon-client-id in the falconSecret Secret instead"))
 		})
 
 		It("should prefer image over the bundled image", func() {
@@ -1505,11 +1498,8 @@ var _ = Describe("falcon", Ordered, func() {
 
 			admission := newAdmission()
 			admission.Spec.Falcon.CID = nil
-			admission.Spec.FalconAPI = &falconv1alpha1.FalconAPI{
-				ClientId:     clientID,
-				ClientSecret: clientSecret,
-				CloudRegion:  "autodiscover",
-			}
+			admission.Spec.FalconAPI = &falconv1alpha1.FalconAPI{CloudRegion: "autodiscover"}
+			admission.Spec.FalconSecret = falconv1alpha1.FalconSecret{Enabled: true, SecretName: falconSecretName}
 			Expect(applyManifest(admission, kacConfig.namespace)).To(Succeed())
 			kacConfig.validateWorkloadImage(And(ContainSubstring("crowdstrike.com/"), Not(Equal(bundledImage))))
 		})
@@ -1609,11 +1599,12 @@ var _ = Describe("falcon", Ordered, func() {
 			sidecarConfig.validateWorkloadImage(Equal(bundledImage))
 		})
 
-		It("should use the bundled image when only client_id is set", func() {
+		It("should reject a client_id set in the resource, which is no longer supported", func() {
 			container := newContainer()
 			container.Spec.FalconAPI = &falconv1alpha1.FalconAPI{ClientId: "e2e-client-id-only", CloudRegion: "us-1"}
-			Expect(applyManifest(container, sidecarConfig.namespace)).To(Succeed())
-			sidecarConfig.validateWorkloadImage(Equal(bundledImage))
+			err := applyManifest(container, sidecarConfig.namespace)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("is no longer supported; set falcon-client-id in the falconSecret Secret instead"))
 		})
 
 		It("should prefer image over the bundled image", func() {
@@ -1632,11 +1623,8 @@ var _ = Describe("falcon", Ordered, func() {
 
 			container := newContainer()
 			container.Spec.Falcon.CID = nil
-			container.Spec.FalconAPI = &falconv1alpha1.FalconAPI{
-				ClientId:     clientID,
-				ClientSecret: clientSecret,
-				CloudRegion:  "autodiscover",
-			}
+			container.Spec.FalconAPI = &falconv1alpha1.FalconAPI{CloudRegion: "autodiscover"}
+			container.Spec.FalconSecret = falconv1alpha1.FalconSecret{Enabled: true, SecretName: falconSecretName}
 			Expect(applyManifest(container, sidecarConfig.namespace)).To(Succeed())
 			sidecarConfig.validateWorkloadImage(And(ContainSubstring("crowdstrike.com/"), Not(Equal(bundledImage))))
 		})
@@ -1696,11 +1684,12 @@ var _ = Describe("falcon", Ordered, func() {
 			nodeConfig.validateWorkloadImage(Equal(bundledImage))
 		})
 
-		It("should use the bundled image when only client_id is set", func() {
+		It("should reject a client_id set in the resource, which is no longer supported", func() {
 			nodeSensor := newNodeSensor()
 			nodeSensor.Spec.FalconAPI = &falconv1alpha1.FalconAPI{ClientId: "e2e-client-id-only", CloudRegion: "us-1"}
-			Expect(applyManifest(nodeSensor, nodeConfig.namespace)).To(Succeed())
-			nodeConfig.validateWorkloadImage(Equal(bundledImage))
+			err := applyManifest(nodeSensor, nodeConfig.namespace)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("is no longer supported; set falcon-client-id in the falconSecret Secret instead"))
 		})
 
 		It("should prefer node.image over the bundled image", func() {
@@ -1719,11 +1708,8 @@ var _ = Describe("falcon", Ordered, func() {
 			// The real sensor image is pulled, so node cleanup can run and remove the sensor from the node
 			nodeSensor := newNodeSensor()
 			nodeSensor.Spec.Falcon.CID = nil
-			nodeSensor.Spec.FalconAPI = &falconv1alpha1.FalconAPI{
-				ClientId:     clientID,
-				ClientSecret: clientSecret,
-				CloudRegion:  "autodiscover",
-			}
+			nodeSensor.Spec.FalconAPI = &falconv1alpha1.FalconAPI{CloudRegion: "autodiscover"}
+			nodeSensor.Spec.FalconSecret = falconv1alpha1.FalconSecret{Enabled: true, SecretName: falconSecretName}
 			enableCleanup := false
 			nodeSensor.Spec.Node.NodeCleanup = &enableCleanup
 			Expect(applyManifest(nodeSensor, nodeConfig.namespace)).To(Succeed())

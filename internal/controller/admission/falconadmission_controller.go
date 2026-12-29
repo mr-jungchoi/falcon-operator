@@ -11,6 +11,7 @@ import (
 	falconv1alpha1 "github.com/crowdstrike/falcon-operator/api/falcon/v1alpha1"
 	"github.com/crowdstrike/falcon-operator/internal/controller/assets"
 	k8sutils "github.com/crowdstrike/falcon-operator/internal/controller/common"
+	"github.com/crowdstrike/falcon-operator/internal/controller/secretwatch"
 	"github.com/crowdstrike/falcon-operator/pkg/aws"
 	"github.com/crowdstrike/falcon-operator/pkg/common"
 	"github.com/crowdstrike/falcon-operator/pkg/registry/pulltoken"
@@ -29,8 +30,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -38,14 +41,19 @@ import (
 // FalconAdmissionReconciler reconciles a FalconAdmission object
 type FalconAdmissionReconciler struct {
 	client.Client
-	Reader    client.Reader
-	Scheme    *runtime.Scheme
-	OpenShift bool
+	Reader   client.Reader
+	Scheme   *runtime.Scheme
+	Recorder events.EventRecorder
+	// SecretCache is a metadata-only cache of every Secret. When set, the controller reconciles a resource when the
+	// Secret named by its falconSecret is written.
+	SecretCache cache.Cache
+	OpenShift   bool
+	unsupported k8sutils.UnsupportedFieldsReporter
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *FalconAdmissionReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&falconv1alpha1.FalconAdmission{}).
 		Owns(&corev1.Namespace{}).
 		Owns(&corev1.ConfigMap{}).
@@ -53,8 +61,11 @@ func (r *FalconAdmissionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.Secret{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
-		Owns(&arv1.ValidatingWebhookConfiguration{}).
-		Complete(r)
+		Owns(&arv1.ValidatingWebhookConfiguration{})
+	if r.SecretCache != nil {
+		b = b.WatchesRawSource(secretwatch.Source(r.SecretCache, secretwatch.Admissions(mgr.GetClient())))
+	}
+	return b.Complete(r)
 }
 
 func (r *FalconAdmissionReconciler) GetK8sClient() client.Client {
@@ -65,6 +76,7 @@ func (r *FalconAdmissionReconciler) GetK8sReader() client.Reader {
 	return r.Reader
 }
 
+//+kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 //+kubebuilder:rbac:groups=falcon.crowdstrike.com,resources=falconadmissions,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=falcon.crowdstrike.com,resources=falconadmissions/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=falcon.crowdstrike.com,resources=falconadmissions/finalizers,verbs=update
@@ -124,6 +136,13 @@ func (r *FalconAdmissionReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
+	// Before the falconSecret Secret is read and before any workload is touched. A resource that is being deleted, or
+	// owned by a FalconDeployment, is not stopped here.
+	if err := r.unsupported.Check(ctx, r.Client, log, r.Recorder, falconAdmission, &falconAdmission.Status.Conditions,
+		k8sutils.InlineSecretFields(falconAdmission.Spec.FalconAPI, &falconAdmission.Spec.Falcon)); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	validate, err := k8sutils.CheckRunningPodLabels(r.Reader, ctx, falconAdmission.Spec.InstallNamespace, common.CRLabels("deployment", falconAdmission.Name, common.FalconAdmissionController))
 	if err != nil {
 		return ctrl.Result{}, err
@@ -168,6 +187,19 @@ func (r *FalconAdmissionReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			log.Error(err, "Failed to update FalconAdmission status for falconAdmission.Status.Version")
 			return ctrl.Result{}, err
 		}
+	}
+
+	// The Secret lives in installNamespace, which the user creates before the resource. It is read before anything is
+	// created or changed, so a missing Secret never leaves a workload whose pods cannot start. The values stay in
+	// secretData for this reconcile and are never written to the resource.
+	secretData, stop, err := k8sutils.ResolveFalconSecret(ctx, r.Client, r.Reader, log, r.Recorder, falconAdmission,
+		&falconAdmission.Status.Conditions, falconAdmission.Spec.FalconSecret, falconAdmission.Spec.InstallNamespace,
+		func(d *k8sutils.FalconSecretData) bool { return admissionNeedsAPI(falconAdmission, d) })
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if stop {
+		return ctrl.Result{}, nil
 	}
 
 	if err := r.reconcileNamespace(ctx, req, log, falconAdmission); err != nil {
@@ -255,13 +287,12 @@ func (r *FalconAdmissionReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	if falconAdmission.Spec.FalconSecret.Enabled {
-		if err = r.injectFalconSecretData(ctx, falconAdmission, log); err != nil {
-			return ctrl.Result{}, err
-		}
+	cid, err := r.resolveCID(ctx, falconAdmission, secretData)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
-	configUpdated, err := r.reconcileConfigMap(ctx, req, log, falconAdmission)
+	configUpdated, err := r.reconcileConfigMap(ctx, req, log, falconAdmission, cid)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -281,7 +312,7 @@ func (r *FalconAdmissionReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	err = r.reconcileAdmissionDeployment(ctx, req, log, falconAdmission)
+	err = r.reconcileAdmissionDeployment(ctx, req, log, falconAdmission, secretData)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -540,7 +571,7 @@ func (r *FalconAdmissionReconciler) reconcileAdmissionValidatingWebHook(ctx cont
 	return false, nil
 }
 
-func (r *FalconAdmissionReconciler) reconcileAdmissionDeployment(ctx context.Context, req ctrl.Request, log logr.Logger, falconAdmission *falconv1alpha1.FalconAdmission) error {
+func (r *FalconAdmissionReconciler) reconcileAdmissionDeployment(ctx context.Context, req ctrl.Request, log logr.Logger, falconAdmission *falconv1alpha1.FalconAdmission, secretData *k8sutils.FalconSecretData) error {
 	imageUri, err := r.imageUri(ctx, falconAdmission)
 	if err != nil {
 		return fmt.Errorf("unable to determine falcon container image URI: %v", err)
@@ -553,6 +584,7 @@ func (r *FalconAdmissionReconciler) reconcileAdmissionDeployment(ctx context.Con
 
 	existingDeployment := &appsv1.Deployment{}
 	dep := assets.AdmissionDeployment(falconAdmission.Name, falconAdmission.Spec.InstallNamespace, common.FalconAdmissionController, imageUri, falconAdmission, log)
+	k8sutils.ApplyFalconSecret(&dep.Spec.Template, secretData, k8sutils.SecretEnvProvisioningToken)
 
 	if len(proxy.ReadProxyVarsFromEnv()) > 0 {
 		for i, container := range dep.Spec.Template.Spec.Containers {
@@ -746,6 +778,21 @@ func (r *FalconAdmissionReconciler) reconcileAdmissionDeployment(ctx context.Con
 			updated = true
 		}
 
+		want, wanted := dep.Spec.Template.Annotations[common.FalconSecretVersionAnnotation]
+		have, has := existingDeployment.Spec.Template.Annotations[common.FalconSecretVersionAnnotation]
+		if wanted != has || want != have {
+			log.V(1).Info("Updating FalconAdmission Deployment: falconSecret version changed")
+			if !wanted {
+				delete(existingDeployment.Spec.Template.Annotations, common.FalconSecretVersionAnnotation)
+			} else {
+				if existingDeployment.Spec.Template.Annotations == nil {
+					existingDeployment.Spec.Template.Annotations = map[string]string{}
+				}
+				existingDeployment.Spec.Template.Annotations[common.FalconSecretVersionAnnotation] = want
+			}
+			updated = true
+		}
+
 		if updated {
 			existingDeployment.SetGroupVersionKind(appsv1.SchemeGroupVersion.WithKind("Deployment"))
 			if err := k8sutils.Update(r.Client, ctx, req, log, falconAdmission, &falconAdmission.Status, existingDeployment); err != nil {
@@ -887,10 +934,14 @@ func (r *FalconAdmissionReconciler) admissionDeploymentUpdate(ctx context.Contex
 	return nil
 }
 
-func (r *FalconAdmissionReconciler) injectFalconSecretData(ctx context.Context, falconAdmission *falconv1alpha1.FalconAdmission, logger logr.Logger) error {
-	logger.Info("injecting Falcon secret data into Spec.Falcon and Spec.FalconAPI - sensitive manifest values will be overwritten with values in k8s secret")
-
-	return k8sutils.InjectFalconSecretData(ctx, r, falconAdmission)
+// admissionNeedsAPI reports whether this reconcile must call the Falcon API: to look up the CID, or to find the image
+// and pull token when no image is set.
+func admissionNeedsAPI(falconAdmission *falconv1alpha1.FalconAdmission, d *k8sutils.FalconSecretData) bool {
+	cidKnown := falconAdmission.Spec.Falcon.CID != nil || (falconAdmission.Spec.FalconAPI != nil && falconAdmission.Spec.FalconAPI.CID != nil) || d.CID != nil
+	if !cidKnown {
+		return true
+	}
+	return falconAdmission.Spec.Image == "" && os.Getenv("RELATED_IMAGE_ADMISSION_CONTROLLER") == ""
 }
 
 // admissionDisabledNamespaces returns the de-duplicated list of namespaces the

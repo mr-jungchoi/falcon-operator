@@ -49,13 +49,27 @@ func TestImageUri_RelatedImage_ClientIdOnly_UsesRelatedImage(t *testing.T) {
 	assert.Equal(t, "bundled-image:latest", uri)
 }
 
-func TestImageUri_RelatedImage_WithCredentials_FallsThrough(t *testing.T) {
+func TestImageUri_RelatedImage_InlineCredentialsDoNotEnableTheAPI(t *testing.T) {
+	// Catches: inline credentials, which are no longer supported, still switching off the bundled image.
 	require.NoError(t, os.Setenv("RELATED_IMAGE_IMAGE_ANALYZER", "bundled-image:latest"))
 	t.Cleanup(func() { os.Unsetenv("RELATED_IMAGE_IMAGE_ANALYZER") })
 
 	r := &FalconImageAnalyzerReconciler{}
 	fia := &falconv1alpha1.FalconImageAnalyzer{}
 	fia.Spec.FalconAPI = &falconv1alpha1.FalconAPI{ClientId: "abc123", ClientSecret: "def456"}
+
+	uri, err := r.imageUri(context.Background(), fia)
+	require.NoError(t, err)
+	assert.Equal(t, "bundled-image:latest", uri)
+}
+
+func TestImageUri_RelatedImage_WithFalconSecretCredentials_FallsThrough(t *testing.T) {
+	require.NoError(t, os.Setenv("RELATED_IMAGE_IMAGE_ANALYZER", "bundled-image:latest"))
+	t.Cleanup(func() { os.Unsetenv("RELATED_IMAGE_IMAGE_ANALYZER") })
+
+	r := &FalconImageAnalyzerReconciler{}
+	fia := &falconv1alpha1.FalconImageAnalyzer{}
+	fia.Spec.FalconSecret = falconv1alpha1.FalconSecret{Enabled: true, SecretName: "falcon-creds"}
 
 	_, err := r.imageUri(context.Background(), fia)
 	assert.Error(t, err)
@@ -67,7 +81,7 @@ func TestRegistryUri_CrowdStrike_NoCredentials(t *testing.T) {
 	fia.Spec.Registry.Type = falconv1alpha1.RegistryTypeCrowdStrike
 
 	_, err := r.registryUri(context.Background(), fia)
-	assert.ErrorContains(t, err, "must be configured when using CrowdStrike registry")
+	assert.ErrorContains(t, err, "falconSecret must be enabled with a Secret in installNamespace when using the CrowdStrike registry")
 }
 
 func TestImageUri_RelatedImage_WithFalconSecret_FallsThrough(t *testing.T) {

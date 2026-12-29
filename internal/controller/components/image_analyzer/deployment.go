@@ -31,6 +31,8 @@ func (ia *ImageAnalyzer) deployment() (*appsv1.Deployment, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The pod reads the Falcon API client from the falconSecret Secret.
+	k8sutils.ApplyFalconSecret(&dep.Spec.Template, ia.cfg.FalconSecret, k8sutils.SecretEnvImageAnalyzerAPI)
 	// Metadata and pod template share one label map; the selector is separate and stays unchanged.
 	ia.withAppLabels(dep.Labels)
 	ia.withAppLabels(dep.Spec.Template.Labels)
@@ -121,6 +123,13 @@ func (ia *ImageAnalyzer) reconcileDeployment(ctx context.Context) error {
 				existingContainer.Env = finalEnv
 				updated = true
 			}
+		}
+
+		// The credential references and the Secret version are compared, so a Deployment an older operator created, which
+		// read them from the ConfigMap, is updated in place and its pods roll.
+		if k8sutils.SyncFalconSecret(&existing.Spec.Template, &dep.Spec.Template, []string{"AGENT_CLIENT_ID", "AGENT_CLIENT_SECRET"}) {
+			log.V(1).Info("Updating FCG Image Analyzer Deployment: falconSecret references changed")
+			updated = true
 		}
 
 		if !reflect.DeepEqual(dep.Spec.Template.Spec.ImagePullSecrets, existing.Spec.Template.Spec.ImagePullSecrets) {

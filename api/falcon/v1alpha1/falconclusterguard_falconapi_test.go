@@ -1,50 +1,67 @@
 package v1alpha1
 
-import "testing"
+import (
+	"reflect"
+	"strings"
+	"testing"
+
+	"k8s.io/utils/ptr"
+)
 
 func TestFalconClusterGuardFalconAPI_API(t *testing.T) {
+	// Catches: dropping the host override or CID, which select the API endpoint and customer.
 	var nilAPI *FalconClusterGuardFalconAPI
 	if got := nilAPI.API(); got != nil {
 		t.Errorf("API() on nil = %+v, want nil", got)
 	}
 
-	fa := &FalconClusterGuardFalconAPI{
-		FalconAPI:    FalconAPI{CloudRegion: "us-1", ClientId: "id", ClientSecret: "secret"},
-		HostOverride: "api.example.com",
-	}
+	fa := &FalconClusterGuardFalconAPI{CloudRegion: "us-1", CID: ptr.To("1234567890ABCDEF1234567890ABCDEF-12"), HostOverride: "api.example.com"}
 	got := fa.API()
-	if got.HostOverride != "api.example.com" || got.CloudRegion != "us-1" || got.ClientId != "id" {
-		t.Errorf("API() = %+v, want the FalconAPI with HostOverride api.example.com", got)
+	if got.HostOverride != "api.example.com" || got.CloudRegion != "us-1" || got.CID == nil || *got.CID != *fa.CID {
+		t.Errorf("API() = %+v, want region, CID and host override of the spec", got)
 	}
-	if cfg := got.ApiConfig(); cfg.Host() != "api.example.com" {
+	if got.ClientId != "" || got.ClientSecret != "" {
+		t.Errorf("API() must not carry credentials, got %+v", got)
+	}
+	if cfg := got.ApiConfig("id", "secret"); cfg.Host() != "api.example.com" || cfg.ClientId != "id" {
 		t.Errorf("ApiConfig().Host() = %q, want api.example.com", cfg.Host())
 	}
 
-	got.ClientId = "changed"
-	if fa.ClientId != "id" {
+	got.CloudRegion = "changed"
+	if fa.CloudRegion != "us-1" {
 		t.Error("API() must return a copy, not a pointer into the spec")
 	}
 }
 
-func TestFalconClusterGuard_SetFalconAPISpecKeepsHostOverride(t *testing.T) {
-	fcg := &FalconClusterGuard{Spec: FalconClusterGuardSpec{
-		FalconAPI: &FalconClusterGuardFalconAPI{HostOverride: "api.example.com"},
-	}}
-
-	// As InjectFalconSecretData does with the credentials from a FalconSecret.
-	api := fcg.GetFalconAPISpec()
-	api.ClientId = "injected-id"
-	fcg.SetFalconAPISpec(api)
-	if got := fcg.Spec.FalconAPI; got.ClientId != "injected-id" || got.HostOverride != "api.example.com" {
-		t.Errorf("Spec.FalconAPI = %+v, want the injected client ID and HostOverride api.example.com", got)
+func TestFalconClusterGuardFalconSensor_Sensor(t *testing.T) {
+	// Catches: a field of the FCG sensor type that does not reach the shared sensor settings.
+	in := FalconClusterGuardFalconSensor{
+		CID: ptr.To("1234567890ABCDEF1234567890ABCDEF-12"), APD: ptr.To(true), APH: "proxy", APP: ptr.To(3128),
+		Billing: "metered", Tags: []string{"a"}, Trace: "warn",
 	}
-
-	empty := &FalconClusterGuard{}
-	if empty.GetFalconAPISpec() != nil {
-		t.Error("GetFalconAPISpec() should be nil when falcon_api is not set")
+	want := FalconSensor{CID: in.CID, APD: in.APD, APH: "proxy", APP: in.APP, Billing: "metered", Tags: []string{"a"}, Trace: "warn"}
+	if got := in.Sensor(); !reflect.DeepEqual(got, want) {
+		t.Errorf("Sensor() = %+v, want %+v", got, want)
 	}
-	empty.SetFalconAPISpec(&FalconAPI{ClientId: "injected-id"})
-	if empty.Spec.FalconAPI == nil || empty.Spec.FalconAPI.ClientId != "injected-id" {
-		t.Errorf("SetFalconAPISpec() on an unset falcon_api = %+v, want the injected client ID", empty.Spec.FalconAPI)
+	if got := in.Sensor(); got.PToken != "" {
+		t.Error("FalconClusterGuard has no provisioning token")
+	}
+}
+
+func TestFalconClusterGuardHasNoInlineCredentialFields(t *testing.T) {
+	// Catches: a credential field coming back onto an unreleased type that must never hold one.
+	for _, typ := range []reflect.Type{
+		reflect.TypeFor[FalconClusterGuardFalconAPI](),
+		reflect.TypeFor[FalconClusterGuardFalconSensor](),
+		reflect.TypeFor[FalconClusterGuardFalconOverrides](),
+	} {
+		for i := 0; i < typ.NumField(); i++ {
+			tag := typ.Field(i).Tag.Get("json")
+			for _, banned := range []string{"client_id", "client_secret", "provisioning_token"} {
+				if strings.HasPrefix(tag, banned) {
+					t.Errorf("%s has the field %q", typ.Name(), banned)
+				}
+			}
+		}
 	}
 }

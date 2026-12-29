@@ -65,9 +65,6 @@ var (
 		metadataName:  "falcon-container-sensor",
 		componentName: "container_sensor",
 	}
-	secretConfig = crConfig{
-		namespace: falconSecretNamespace,
-	}
 	falconDeploymentConfig = crConfig{
 		kind:         "FalconDeployment",
 		namespace:    namespace,
@@ -184,8 +181,12 @@ func (cr crConfig) deleteNamespace() {
 	ExpectWithOffset(2, err).NotTo(HaveOccurred())
 }
 
+// waitForNamespaceDeletion deletes the install namespace and waits for it to go. The test created the namespace and the
+// Secret in it before the resource, as a user does, so the operator does not own the namespace and deleting the resource
+// leaves it, and the Secret, in place.
 func (cr crConfig) waitForNamespaceDeletion() {
-	By(fmt.Sprintf("waiting for %s namespace to be fully deleted", cr.namespace))
+	By(fmt.Sprintf("deleting the %s namespace the test created, and waiting for it to be fully deleted", cr.namespace))
+	_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", cr.namespace, "--ignore-not-found=true", "--wait=false"))
 	cmd := exec.Command("kubectl", "wait", "--for=delete",
 		fmt.Sprintf("namespace/%s", cr.namespace),
 		"--timeout=300s")
@@ -335,7 +336,8 @@ func (cr crConfig) deleteCrInstance() {
 	_, err := utils.Run(cmd)
 	ExpectWithOffset(1, err).NotTo(HaveOccurred())
 
-	By(fmt.Sprintf("waiting for %s namespace to be fully deleted", cr.namespace))
+	By(fmt.Sprintf("deleting the %s namespace the test created, and waiting for it to be fully deleted", cr.namespace))
+	_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", cr.namespace, "--ignore-not-found=true", "--wait=false"))
 	namespaceDeleted := func() error {
 		cmd := exec.Command("kubectl", "get", "namespace", cr.namespace, "--ignore-not-found=true", "-o", "name")
 		output, err := utils.Run(cmd)

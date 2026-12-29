@@ -8,7 +8,6 @@ import (
 
 	falconv1alpha1 "github.com/crowdstrike/falcon-operator/api/falcon/v1alpha1"
 	k8sutils "github.com/crowdstrike/falcon-operator/internal/controller/common"
-	internalErrors "github.com/crowdstrike/falcon-operator/internal/errors"
 	"github.com/crowdstrike/falcon-operator/pkg/common"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -16,6 +15,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -235,23 +235,13 @@ var _ = Describe("FalconAdmission controller", func() {
 			}, 20*time.Second, time.Second).Should(Succeed())
 		})
 
-		It("should correctly handle and inject existing secrets into configmap", func() {
+		It("should read a self-managed Secret in installNamespace without copying it into the ConfigMap", func() {
 			By("Creating test secrets")
 			clientId := "test-client-id"
 			clientSecret := "test-client-secret"
 			provisioningToken := "1a2b3c4d"
 			secretName := "falcon-secret"
-			testSecretNamespace := "falcon-secret"
-
-			falconSecretNamespace := corev1.Namespace{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      testSecretNamespace,
-					Namespace: testSecretNamespace,
-				},
-			}
-
-			err := k8sClient.Create(ctx, &falconSecretNamespace)
-			Expect(err).To(Not(HaveOccurred()))
+			testSecretNamespace := namespaceName
 
 			testSecret := &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
@@ -266,13 +256,12 @@ var _ = Describe("FalconAdmission controller", func() {
 					"falcon-provisioning-token": provisioningToken,
 				},
 			}
-			err = k8sClient.Create(ctx, testSecret)
+			err := k8sClient.Create(ctx, testSecret)
 			Expect(err).To(Not(HaveOccurred()))
 
 			By("Creating the FalconAdmission CR with FalconSecret configured")
 			falconAdmission.Spec.FalconSecret = falconv1alpha1.FalconSecret{
 				Enabled:    true,
-				Namespace:  testSecretNamespace,
 				SecretName: secretName,
 			}
 
@@ -335,7 +324,10 @@ var _ = Describe("FalconAdmission controller", func() {
 				Expect(admissionDeployment).To(haveContainerNamed("falcon-kac"))
 				Expect(admissionDeployment).To(haveContainerWithConfigMapEnvFrom("falcon-kac", configMapName))
 				Expect(admissionConfigMap.Data["FALCONCTL_OPT_CID"]).To(Equal(falconCID))
-				Expect(admissionConfigMap.Data["FALCONCTL_OPT_PROVISIONING_TOKEN"]).To(Equal(provisioningToken))
+				Expect(admissionConfigMap.Data).NotTo(HaveKey("FALCONCTL_OPT_PROVISIONING_TOKEN"))
+				for _, v := range admissionConfigMap.Data {
+					Expect(v).NotTo(Or(Equal(provisioningToken), Equal(clientSecret), Equal(clientId)))
+				}
 
 				return nil
 			}, 10*time.Second, time.Second).Should(Succeed())
@@ -373,20 +365,10 @@ var _ = Describe("FalconAdmission controller", func() {
 			Expect(err).To(Not(HaveOccurred()))
 		})
 
-		It("should error if falcon secret is enabled and Falcon API credentials are missing", func() {
+		It("should report, not fail, when the Secret has no Falcon API credentials and the API is needed", func() {
 			By("Creating test secrets - without Falcon API credentials")
 			secretName := "falcon-secrets-1"
-			testSecretNamespace := "falcon-secret-1"
-
-			falconSecretNamespace := corev1.Namespace{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      testSecretNamespace,
-					Namespace: testSecretNamespace,
-				},
-			}
-
-			err := k8sClient.Create(ctx, &falconSecretNamespace)
-			Expect(err).To(Not(HaveOccurred()))
+			testSecretNamespace := namespaceName
 
 			testSecret := &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
@@ -395,16 +377,15 @@ var _ = Describe("FalconAdmission controller", func() {
 				},
 				Type: corev1.SecretTypeOpaque,
 				StringData: map[string]string{
-					"falcon-cid": falconCID,
+					"falcon-provisioning-token": "1a2b3c4d",
 				},
 			}
-			err = k8sClient.Create(ctx, testSecret)
+			err := k8sClient.Create(ctx, testSecret)
 			Expect(err).To(Not(HaveOccurred()))
 
 			By("Creating the FalconAdmission CR with FalconSecret configured")
 			falconAdmission.Spec.FalconSecret = falconv1alpha1.FalconSecret{
 				Enabled:    true,
-				Namespace:  testSecretNamespace,
 				SecretName: secretName,
 			}
 			falconAdmission.Spec.Image = ""
@@ -428,7 +409,15 @@ var _ = Describe("FalconAdmission controller", func() {
 			_, err = falconAdmissionReconciler.Reconcile(ctx, reconcile.Request{
 				NamespacedName: admissionNamespacedName,
 			})
-			Expect(err).To(MatchError(ContainSubstring(internalErrors.ErrMissingFalconAPICredentialsInSecret.Error())))
+			Expect(err).To(Not(HaveOccurred()), "a missing key is reported on the resource, not retried with backoff")
+
+			found := &falconv1alpha1.FalconAdmission{}
+			Expect(k8sClient.Get(ctx, admissionNamespacedName, found)).To(Succeed())
+			cond := meta.FindStatusCondition(found.Status.Conditions, falconv1alpha1.ConditionFailed)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Reason).To(Equal(falconv1alpha1.ReasonFalconSecretInvalid))
+			Expect(cond.Message).To(ContainSubstring("falcon-client-id"))
+			Expect(cond.Message).To(ContainSubstring("falcon-client-secret"))
 
 			By("Cleaning up the test specific resources")
 			err = k8sClient.Delete(ctx, testSecret)

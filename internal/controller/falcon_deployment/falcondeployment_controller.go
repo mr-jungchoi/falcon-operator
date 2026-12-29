@@ -11,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -22,6 +23,7 @@ import (
 
 	"dario.cat/mergo"
 	falconv1alpha1 "github.com/crowdstrike/falcon-operator/api/falcon/v1alpha1"
+	k8sutils "github.com/crowdstrike/falcon-operator/internal/controller/common"
 	"github.com/crowdstrike/falcon-operator/pkg/common"
 	"github.com/crowdstrike/falcon-operator/version"
 	"github.com/go-logr/logr"
@@ -32,11 +34,14 @@ const clusterGuardReadyCondition = "FalconClusterGuardReady"
 // FalconDeploymentReconciler reconciles a FalconDeployment object
 type FalconDeploymentReconciler struct {
 	client.Client
-	Reader    client.Reader
-	Scheme    *runtime.Scheme
-	OpenShift bool
+	Reader      client.Reader
+	Scheme      *runtime.Scheme
+	Recorder    events.EventRecorder
+	OpenShift   bool
+	unsupported k8sutils.UnsupportedFieldsReporter
 }
 
+//+kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 //+kubebuilder:rbac:groups=falcon.crowdstrike.com,resources=falcondeployments,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=falcon.crowdstrike.com,resources=falcondeployments/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=falcon.crowdstrike.com,resources=falcondeployments/finalizers,verbs=update
@@ -85,6 +90,13 @@ func (r *FalconDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
+	// The FalconDeployment reports for the resources it creates, so it checks its own spec, including every child
+	// section, before it creates or changes any of them. A resource that is being deleted is not stopped here.
+	if err := r.unsupported.Check(ctx, r.Client, log, r.Recorder, falconDeployment, &falconDeployment.Status.Conditions,
+		k8sutils.FalconDeploymentInlineSecretFields(&falconDeployment.Spec)); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	// Let's just set the status as Unknown when no status is available
 	if len(falconDeployment.Status.Conditions) == 0 {
 		err := r.statusUpdate(ctx, req, log, falconDeployment, falconv1alpha1.ConditionPending,
@@ -109,16 +121,6 @@ func (r *FalconDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			log.Error(err, "Failed to update FalconDeployment status for FalconDeployment.Status.Version")
 			return ctrl.Result{}, err
 		}
-	}
-
-	if falconDeployment.Spec.FalconAPI != nil {
-		cloud, err := falconDeployment.Spec.FalconAPI.FalconCloudWithSecret(ctx, r.Reader, falconDeployment.Spec.FalconSecret)
-		if err != nil {
-			log.Error(err, "Failed to get Cloud Region")
-			return ctrl.Result{}, err
-		}
-
-		falconDeployment.Spec.FalconAPI.CloudRegion = cloud.String()
 	}
 
 	if err = r.reconcileAdmissionController(ctx, log, falconDeployment); err != nil {
@@ -220,6 +222,9 @@ func (r *FalconDeploymentReconciler) reconcileAdmissionController(ctx context.Co
 			return fmt.Errorf("unable to merge specs for FalconAdmission: %v", err)
 		}
 
+		// The Secret is read from each resource's own installNamespace, so a namespace is never passed down.
+		newFalconAdmission.Spec.FalconSecret.Namespace = ""
+
 		if len(admissionList.Items) == 0 {
 			if err := ctrl.SetControllerReference(falconDeployment, newFalconAdmission, r.Scheme); err != nil {
 				return fmt.Errorf("unable to set controller reference for %s: %v", newFalconAdmission.Name, err)
@@ -284,6 +289,9 @@ func (r *FalconDeploymentReconciler) reconcileNodeSensor(ctx context.Context, lo
 		if err := mergo.Merge(&newNodeSensor.Spec, falconDeployment.Spec.FalconNodeSensor, mergo.WithOverride); err != nil {
 			return fmt.Errorf("unable to merge specs for FalconNodeSensor: %v", err)
 		}
+
+		// The Secret is read from each resource's own installNamespace, so a namespace is never passed down.
+		newNodeSensor.Spec.FalconSecret.Namespace = ""
 
 		if len(nodeSensorList.Items) == 0 {
 			if err := ctrl.SetControllerReference(falconDeployment, newNodeSensor, r.Scheme); err != nil {
@@ -374,6 +382,9 @@ func (r *FalconDeploymentReconciler) reconcileImageAnalyzer(ctx context.Context,
 			return fmt.Errorf("unable to merge specs for FalconImageAnalyzer: %v", err)
 		}
 
+		// The Secret is read from each resource's own installNamespace, so a namespace is never passed down.
+		newImageAnalyzer.Spec.FalconSecret.Namespace = ""
+
 		if len(imageAnalyzerList.Items) == 0 {
 			if err := ctrl.SetControllerReference(falconDeployment, newImageAnalyzer, r.Scheme); err != nil {
 				return fmt.Errorf("unable to set controller reference for %s: %v", newImageAnalyzer.Name, err)
@@ -438,6 +449,9 @@ func (r *FalconDeploymentReconciler) reconcileContainerSensor(ctx context.Contex
 		if err := mergo.Merge(&newContainerSensor.Spec, falconDeployment.Spec.FalconContainerSensor, mergo.WithOverride); err != nil {
 			return fmt.Errorf("unable to merge specs for FalconContainerSensor: %v", err)
 		}
+
+		// The Secret is read from each resource's own installNamespace, so a namespace is never passed down.
+		newContainerSensor.Spec.FalconSecret.Namespace = ""
 
 		if len(containerSensorList.Items) == 0 {
 			if err := ctrl.SetControllerReference(falconDeployment, newContainerSensor, r.Scheme); err != nil {
@@ -509,14 +523,22 @@ func (r *FalconDeploymentReconciler) reconcileClusterGuard(ctx context.Context, 
 		return clusterGuardConflict(otherClusterGuard.Name), nil
 	}
 
+	// FalconClusterGuard has no field for the API credentials: it reads them from the falconSecret Secret in its own
+	// installNamespace, so only the region and CID are passed down.
 	newClusterGuard := &falconv1alpha1.FalconClusterGuard{}
-	newClusterGuard.SetFalconAPISpec(falconDeployment.Spec.FalconAPI.DeepCopy())
+	if fa := falconDeployment.Spec.FalconAPI; fa != nil {
+		newClusterGuard.Spec.FalconAPI = &falconv1alpha1.FalconClusterGuardFalconAPI{CloudRegion: fa.CloudRegion}
+		if fa.CID != nil {
+			newClusterGuard.Spec.FalconAPI.CID = ptr.To(*fa.CID)
+		}
+	}
 	newClusterGuard.Spec.FalconSecret = falconDeployment.Spec.FalconSecret
 	newClusterGuard.ObjectMeta = metav1.ObjectMeta{Name: common.FalconClusterGuard}
 
 	if err := mergo.Merge(&newClusterGuard.Spec, falconDeployment.Spec.FalconClusterGuard, mergo.WithOverride); err != nil {
 		return "", fmt.Errorf("unable to merge specs for FalconClusterGuard: %v", err)
 	}
+	newClusterGuard.Spec.FalconSecret.Namespace = ""
 
 	if existingClusterGuard == nil {
 		if err := ctrl.SetControllerReference(falconDeployment, newClusterGuard, r.Scheme); err != nil {

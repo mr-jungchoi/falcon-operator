@@ -25,8 +25,33 @@ func (r *FalconAdmissionReconciler) reconcileRegistryCABundleConfigMap(ctx conte
 	return r.reconcileGenericConfigMap(falconAdmission.Name+"-registry-certs", r.newCABundleConfigMap, ctx, req, log, falconAdmission)
 }
 
-func (r *FalconAdmissionReconciler) reconcileConfigMap(ctx context.Context, req ctrl.Request, log logr.Logger, falconAdmission *falconv1alpha1.FalconAdmission) (bool, error) {
-	return r.reconcileGenericConfigMap(falconAdmission.Name+"-config", r.newConfigMap, ctx, req, log, falconAdmission)
+func (r *FalconAdmissionReconciler) reconcileConfigMap(ctx context.Context, req ctrl.Request, log logr.Logger, falconAdmission *falconv1alpha1.FalconAdmission, cid string) (bool, error) {
+	return r.reconcileGenericConfigMap(falconAdmission.Name+"-config", func(ctx context.Context, name string, fa *falconv1alpha1.FalconAdmission) (*corev1.ConfigMap, error) {
+		return r.newConfigMap(ctx, name, fa, cid)
+	}, ctx, req, log, falconAdmission)
+}
+
+// resolveCID returns the CID from falcon.cid, the falconSecret Secret, or falcon_api.cid, and otherwise looks it up
+// with the Falcon API using the client from the Secret.
+func (r *FalconAdmissionReconciler) resolveCID(ctx context.Context, falconAdmission *falconv1alpha1.FalconAdmission, secretData *k8sutils.FalconSecretData) (string, error) {
+	switch {
+	case secretData != nil && secretData.CID != nil:
+		return *secretData.CID, nil
+	case falconAdmission.Spec.Falcon.CID != nil:
+		return *falconAdmission.Spec.Falcon.CID, nil
+	case falconAdmission.Spec.FalconAPI != nil && falconAdmission.Spec.FalconAPI.CID != nil:
+		return *falconAdmission.Spec.FalconAPI.CID, nil
+	case falconAdmission.Spec.FalconAPI == nil && secretData == nil:
+		return "", nil
+	}
+	return falcon_api.FalconCID(ctx, nil, secretData.APIConfig(cloudRegion(falconAdmission), ""))
+}
+
+func cloudRegion(falconAdmission *falconv1alpha1.FalconAdmission) string {
+	if falconAdmission.Spec.FalconAPI != nil {
+		return falconAdmission.Spec.FalconAPI.CloudRegion
+	}
+	return ""
 }
 
 func (r *FalconAdmissionReconciler) reconcileGenericConfigMap(name string, genFunc func(context.Context, string, *falconv1alpha1.FalconAdmission) (*corev1.ConfigMap, error), ctx context.Context, req ctrl.Request, log logr.Logger, falconAdmission *falconv1alpha1.FalconAdmission) (bool, error) {
@@ -80,8 +105,7 @@ func (r *FalconAdmissionReconciler) newCABundleConfigMap(ctx context.Context, na
 	return &corev1.ConfigMap{}, fmt.Errorf("unable to determine contents of Registry TLS CACertificate attribute")
 }
 
-func (r *FalconAdmissionReconciler) newConfigMap(ctx context.Context, name string, falconAdmission *falconv1alpha1.FalconAdmission) (*corev1.ConfigMap, error) {
-	var err error
+func (r *FalconAdmissionReconciler) newConfigMap(ctx context.Context, name string, falconAdmission *falconv1alpha1.FalconAdmission, cid string) (*corev1.ConfigMap, error) {
 	data := common.MakeSensorEnvMap(falconAdmission.Spec.Falcon)
 	admissionControlEnabled := falconAdmission.GetAdmissionControlEnabled()
 
@@ -90,17 +114,6 @@ func (r *FalconAdmissionReconciler) newConfigMap(ctx context.Context, name strin
 	data["__CS_WATCH_EVENTS_ENABLED"] = strconv.FormatBool(falconAdmission.Spec.AdmissionConfig.GetWatcherEnabled())
 	data["__CS_VISIBILITY_CONFIGMAPS_ENABLED"] = strconv.FormatBool(falconAdmission.Spec.AdmissionConfig.GetConfigMapWatcherEnabled())
 
-	cid := ""
-	if falconAdmission.Spec.Falcon.CID != nil {
-		cid = *falconAdmission.Spec.Falcon.CID
-	}
-
-	if cid == "" && falconAdmission.Spec.FalconAPI != nil {
-		cid, err = falcon_api.FalconCID(ctx, falconAdmission.Spec.FalconAPI.CID, falconAdmission.Spec.FalconAPI.ApiConfig())
-		if err != nil {
-			return &corev1.ConfigMap{}, err
-		}
-	}
 	data["FALCONCTL_OPT_CID"] = cid
 	data["__CS_ADMISSION_CONTROL_ENABLED"] = strconv.FormatBool(admissionControlEnabled)
 

@@ -3,18 +3,15 @@ package falcon
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"slices"
 	"strings"
 
 	falconv1alpha1 "github.com/crowdstrike/falcon-operator/api/falcon/v1alpha1"
-	"github.com/crowdstrike/falcon-operator/internal/controller/assets"
-	"github.com/crowdstrike/falcon-operator/pkg/common"
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	ctrl "sigs.k8s.io/controller-runtime"
 )
 
 var aitapExcludedNamespaces = []string{
@@ -26,40 +23,40 @@ var aitapExcludedNamespaces = []string{
 	"falcon-iar",
 }
 
-func (r *FalconContainerReconciler) reconcileAITapSecrets(ctx context.Context, log logr.Logger, falconContainer *falconv1alpha1.FalconContainer) (*corev1.SecretList, error) {
-	secretList := &corev1.SecretList{}
-
+// reconcileAITapSecrets validates the AI-DR configuration and returns the target namespaces that do not have the
+// Secret yet. The operator never creates, copies or updates an AI-DR Secret: the user creates it in each target
+// namespace, and the injected application pods read it. A namespace without it is reported by name, so the user knows
+// where to create it; no value is read.
+func (r *FalconContainerReconciler) reconcileAITapSecrets(ctx context.Context, log logr.Logger, falconContainer *falconv1alpha1.FalconContainer) ([]string, error) {
 	if err := falconContainer.Spec.Injector.AITap.Validate(); err != nil {
-		return secretList, err
+		return nil, err
 	}
 
-	if falconContainer.Spec.Injector.AITap.UseExistingSecret {
-		log.Info("AITap configured to use existing secret, skipping secret creation")
-		return secretList, nil
-	}
-
-	if falconContainer.Spec.Injector.AITap.AidrCollectorApiToken == "" {
-		log.Info("AITap AI-DR token not configured, skipping AITap secret reconciliation")
-		return secretList, nil
+	aitap := falconContainer.Spec.Injector.AITap
+	if !aitap.UseExistingSecret {
+		return nil, nil
 	}
 
 	targetNamespaces, err := r.getAITapTargetNamespaces(ctx, log, falconContainer)
 	if err != nil {
-		return secretList, fmt.Errorf("unable to determine target namespaces for AITap secrets: %v", err)
+		return nil, fmt.Errorf("unable to determine target namespaces for AITap secrets: %v", err)
 	}
 
-	secretName := falconContainer.Spec.Injector.AITap.SecretName()
-
+	secretName := aitap.SecretName()
+	var missing []string
 	for _, ns := range targetNamespaces {
-		secret, err := r.reconcileAITapSecret(ctx, log, falconContainer, ns, secretName)
-		if err != nil {
-			return secretList, fmt.Errorf("unable to reconcile AITap secret in namespace %s: %v", ns, err)
+		secret := &metav1.PartialObjectMetadata{}
+		secret.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Secret"))
+		if err := r.Reader.Get(ctx, types.NamespacedName{Name: secretName, Namespace: ns}, secret); err != nil {
+			if errors.IsNotFound(err) {
+				missing = append(missing, ns)
+				continue
+			}
+			return nil, fmt.Errorf("unable to look up AITap secret %s in namespace %s: %v", secretName, ns, err)
 		}
-		secretList.Items = append(secretList.Items, *secret)
 	}
-
-	log.Info("Successfully reconciled AITap AI-DR secrets", "namespaces", len(targetNamespaces), "secretName", secretName)
-	return secretList, nil
+	slices.Sort(missing)
+	return missing, nil
 }
 
 func (r *FalconContainerReconciler) getAITapTargetNamespaces(ctx context.Context, log logr.Logger, falconContainer *falconv1alpha1.FalconContainer) ([]string, error) {
@@ -97,33 +94,4 @@ func (r *FalconContainerReconciler) getAITapTargetNamespaces(ctx context.Context
 	}
 
 	return nil, nil
-}
-
-func (r *FalconContainerReconciler) reconcileAITapSecret(ctx context.Context, log logr.Logger, falconContainer *falconv1alpha1.FalconContainer, namespace string, secretName string) (*corev1.Secret, error) {
-	secretData := map[string][]byte{
-		".collector-aidr-token": []byte(falconContainer.Spec.Injector.AITap.AidrCollectorApiToken),
-	}
-
-	secret := assets.Secret(secretName, namespace, common.FalconSidecarSensor, secretData, corev1.SecretTypeOpaque)
-	existingSecret := &corev1.Secret{}
-
-	err := common.GetNamespacedObject(ctx, r.Client, r.Reader, types.NamespacedName{Name: secretName, Namespace: namespace}, existingSecret)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			if err := ctrl.SetControllerReference(falconContainer, secret, r.Scheme); err != nil {
-				return &corev1.Secret{}, fmt.Errorf("failed to set controller reference on AITap secret %s: %v", secret.ObjectMeta.Name, err)
-			}
-			log.Info("Creating AITap AI-DR secret", "namespace", namespace, "secretName", secretName)
-			return secret, r.Create(ctx, log, falconContainer, secret)
-		}
-		return &corev1.Secret{}, fmt.Errorf("unable to query existing AITap secret %s in namespace %s: %v", secretName, namespace, err)
-	}
-
-	if !reflect.DeepEqual(secret.Data, existingSecret.Data) {
-		existingSecret.Data = secret.Data
-		log.Info("Updating AITap AI-DR secret", "namespace", namespace, "secretName", secretName)
-		return existingSecret, r.Update(ctx, log, falconContainer, existingSecret)
-	}
-
-	return existingSecret, nil
 }

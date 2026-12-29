@@ -238,7 +238,7 @@ func (n *NodeSensor) daemonSet() (*appsv1.DaemonSet, error) {
 		})
 	}
 
-	return &appsv1.DaemonSet{
+	ds := &appsv1.DaemonSet{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: appsv1.SchemeGroupVersion.String(),
 			Kind:       "DaemonSet",
@@ -262,7 +262,9 @@ func (n *NodeSensor) daemonSet() (*appsv1.DaemonSet, error) {
 				Spec: podSpec,
 			},
 		},
-	}, nil
+	}
+	k8sutils.ApplyFalconSecret(&ds.Spec.Template, n.cfg.FalconSecret, k8sutils.SecretEnvProvisioningToken)
+	return ds, nil
 }
 
 // affinity returns the node affinity of the sensor and cleanup DaemonSets, or nil when none is set.

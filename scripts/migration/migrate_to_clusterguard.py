@@ -31,6 +31,13 @@ Shared credentials:
   They are never written under falconClusterGuard: the FalconDeployment controller passes its own
   top-level values to FalconClusterGuard, and a copy there would override them.
 
+Credentials:
+  The Falcon API client ID and secret, the provisioning token and the AI-DR collector token are not accepted in a Falcon
+  resource any more. The script removes them from the output and writes the ones it finds to a separate Secret manifest,
+  <output>-secret.yaml, readable only by its owner, in the FalconClusterGuard installNamespace. It points falconSecret at
+  that Secret and never prints a value. Apply the Secret before the FalconDeployment. The AI-DR token is not written
+  anywhere: create that Secret in each target namespace and use aitap.useExistingSecret.
+
 Cluster name:
   Every component shares falconClusterGuard.clusterName. A value already in the manifest wins,
   then the first deployed component that sets a valid one (node sensor, then admission, then
@@ -197,7 +204,7 @@ _SHARED_DEFAULTS = {"falcon_api": {"cloud_region": "autodiscover"}, "falconSecre
 _FALCON_DEFAULTS = {"apd": False, "trace": "none"}
 # falcon keys only set at the FalconClusterGuard top level; the rest can be overridden per component.
 _FALCON_TOP_LEVEL_ONLY = ("cid",)
-_FALCON_OVERRIDES = ("apd", "aph", "app", "billing", "provisioning_token", "tags", "trace")
+_FALCON_OVERRIDES = ("apd", "aph", "app", "billing", "tags", "trace")
 
 _PULL_POLICIES = ("Always", "IfNotPresent", "Never")
 
@@ -790,8 +797,8 @@ def assemble(fd_doc: CommentedMap | None, crs: dict[str, CommentedMap],
     for _, deploy_flag in _KINDS.values():
         spec[deploy_flag] = _deployed(spec, deploy_flag)
 
-    # Run FCG migration
-    migrate(fd_doc, warnings)
+    # Run FCG migration. The credentials leave the manifest: extract_credentials turns them into a Secret.
+    migrate(fd_doc, warnings, collect_credentials=True)
 
     return fd_doc
 
@@ -842,7 +849,12 @@ def _group_deploy_flags(spec: CommentedMap) -> None:
     spec.insert(insert_at, "deployClusterGuard", True)
 
 
-def migrate(doc: CommentedMap, warnings: list) -> None:
+def migrate(doc: CommentedMap, warnings: list, collect_credentials: bool = False) -> None:
+    """Migrate a FalconDeployment document in place.
+
+    With collect_credentials, every credential is also removed and kept for extract_credentials, which turns them into a
+    Secret. Without it the credentials are only moved to the top level, which is what the precedence rules are about.
+    """
     kind = doc.get("kind", "")
     if kind != "FalconDeployment":
         warnings.append(f"expected kind FalconDeployment, got {kind!r} — skipping document")
@@ -867,6 +879,14 @@ def migrate(doc: CommentedMap, warnings: list) -> None:
 
     # Credentials stay at the FalconDeployment top level; the controller passes them to FalconClusterGuard.
     _promote_credentials(spec, deployed, warnings)
+
+    # The credentials are taken out now, while every component sub-spec is still there. Taking them later would miss
+    # the ones in a sub-spec that is migrated and deleted below.
+    doc.pop(_PENDING_SECRET, None)
+    if collect_credentials:
+        collected = _collect_credentials(spec, deployed, warnings)
+        if collected:
+            doc[_PENDING_SECRET] = collected
 
     # Skip undeployed sub-specs: the controller ignores them and the CRD fills them with defaults.
     # _promote_credentials already warns about their credentials.
@@ -916,6 +936,144 @@ def migrate(doc: CommentedMap, warnings: list) -> None:
         _translate_registry(spec["registry"], fcg, warnings, "FalconDeployment spec.registry")
 
     _group_deploy_flags(spec)
+
+
+# ---------------------------------------------------------------------------
+# Credentials: moved to a Secret the user applies, never written to a Falcon resource
+# ---------------------------------------------------------------------------
+
+_SECRET_NAME = "falcon-credentials"
+_CREDENTIAL_KEYS = (
+    # (path below a sub-spec or the top level, key in the Secret)
+    (("falcon_api", "client_id"), "falcon-client-id"),
+    (("falcon_api", "client_secret"), "falcon-client-secret"),
+    (("falcon", "provisioning_token"), "falcon-provisioning-token"),
+)
+_AIDR_PATH = ("injector", "aitap", "aidrCollectorApiToken")
+_SECRET_FILE_MODE = 0o600
+
+
+def _take(parent, path):
+    """Remove and return the value at path below parent, or None. Empty parents are left in place."""
+    node = parent
+    for key in path[:-1]:
+        node = node.get(key) if isinstance(node, dict) else None
+        if node is None:
+            return None
+    if isinstance(node, dict) and path[-1] in node:
+        return node.pop(path[-1])
+    return None
+
+
+_PENDING_SECRET = "__credentials__"
+
+
+def _collect_credentials(spec: CommentedMap, deployed: dict[str, bool], warnings: list) -> dict[str, str]:
+    """Remove every credential from the spec and return them by Secret key. Values are never put in a warning.
+
+    The first value found wins: the top level, then the node sensor, admission, image analyzer, container sensor.
+    A component that is not deployed never used its credentials, so they are removed and not kept.
+    """
+    found: dict[str, str] = {}
+    sections = [("spec", spec, True)]
+    for kind, (sub_key, flag) in _KINDS.items():
+        if isinstance(spec.get(sub_key), dict):
+            sections.append((f"spec.{sub_key}", spec[sub_key], deployed[flag]))
+    for where, section, used in sections:
+        for path, key in _CREDENTIAL_KEYS:
+            value = _take(section, path)
+            if _is_unset(value):
+                continue
+            if used:
+                found.setdefault(key, str(value))
+                warnings.append(f"{where}.{'.'.join(path)} was moved to the {key} key of the Secret {_SECRET_NAME}")
+            else:
+                warnings.append(f"{where}.{'.'.join(path)} was removed because its component was not deployed")
+        if where.endswith("falconContainerSensor"):
+            if not _is_unset(_take(section, _AIDR_PATH)):
+                warnings.append(
+                    f"{where}.injector.aitap.aidrCollectorApiToken was removed and its value was not written anywhere: "
+                    "create the AI-DR Secret in each target namespace with the key .collector-aidr-token, and set "
+                    "injector.aitap.useExistingSecret: true with injector.aitap.aidrSecretName"
+                )
+        if isinstance(section.get("falcon_api"), dict) and not section["falcon_api"]:
+            del section["falcon_api"]
+    return found
+
+
+def extract_credentials(doc: CommentedMap, warnings: list):
+    """Return the Secret document for the credentials migrate() collected, or None, and point falconSecret at it.
+
+    FalconDeployment, FalconClusterGuard and the other resources no longer accept the Falcon API client ID and secret,
+    the provisioning token or the AI-DR collector token in their spec. The values go to a Secret in the
+    FalconClusterGuard installNamespace instead.
+    """
+    found = doc.pop(_PENDING_SECRET, None) or {}
+    spec = doc.get("spec")
+    if not isinstance(spec, CommentedMap):
+        return None
+    # A provisioning token cannot be an FalconClusterGuard override either; migrate() never copies one there, but a
+    # manifest that is already a FalconClusterGuard may hold them.
+    fcg = spec.get("falconClusterGuard") or {}
+    for parent in [fcg] + [fcg.get(p) for p in ("controller", "nodeSensor") if isinstance(fcg.get(p), dict)]:
+        value = _take(parent, ("falcon", "provisioning_token")) if isinstance(parent, dict) else None
+        if not _is_unset(value):
+            found.setdefault("falcon-provisioning-token", str(value))
+            warnings.append(f"a provisioning token under falconClusterGuard was moved to the falcon-provisioning-token key of the Secret {_SECRET_NAME}")
+
+    namespace = fcg.get("installNamespace") or "falcon-system"
+
+    fs = spec.get("falconSecret")
+    if isinstance(fs, dict) and "namespace" in fs:
+        if fs.get("namespace") not in (None, "", namespace):
+            warnings.append(
+                f"spec.falconSecret.namespace {fs['namespace']!r} was removed: the Secret must be in the "
+                f"installNamespace {namespace!r}, so create it there"
+            )
+        del fs["namespace"]
+    for key in ("falconNodeSensor", "falconAdmission", "falconImageAnalyzer", "falconContainerSensor"):
+        sub = spec.get(key)
+        if isinstance(sub, dict) and isinstance(sub.get("falconSecret"), dict) and "namespace" in sub["falconSecret"]:
+            del sub["falconSecret"]["namespace"]
+
+    if not found:
+        return None
+
+    if not isinstance(spec.get("falconSecret"), dict) or not spec["falconSecret"].get("enabled"):
+        spec["falconSecret"] = CommentedMap({"enabled": True, "secretName": _SECRET_NAME})
+    elif not spec["falconSecret"].get("secretName"):
+        spec["falconSecret"]["secretName"] = _SECRET_NAME
+    name = spec["falconSecret"]["secretName"]
+
+    warnings.append(
+        f"Credentials were moved to a Secret named {name!r} for the namespace {namespace!r}. Review the separate Secret "
+        "manifest, apply it before the FalconDeployment, and keep it out of source control."
+    )
+    return CommentedMap({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": CommentedMap({"name": name, "namespace": namespace}),
+        "type": "Opaque",
+        "stringData": CommentedMap(found),
+    })
+
+
+def secret_manifest_path(output_path: str) -> str:
+    """The Secret manifest is written next to the output file, as <name>-secret.yaml."""
+    root, ext = os.path.splitext(output_path)
+    return f"{root}-secret{ext or '.yaml'}"
+
+
+def write_secret_manifest(secret: CommentedMap, path: str) -> None:
+    """Write the Secret manifest readable only by its owner. The file is created with that mode, never tightened later."""
+    if os.path.exists(path):
+        os.chmod(path, _SECRET_FILE_MODE)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, _SECRET_FILE_MODE)
+    os.fchmod(fd, _SECRET_FILE_MODE)
+    _yaml = YAML()
+    _yaml.preserve_quotes = True
+    with os.fdopen(fd, "w") as f:
+        _yaml.dump(secret, f)
 
 
 # ---------------------------------------------------------------------------
@@ -1464,6 +1622,7 @@ def main() -> None:
     apply_overrides(fd, fcg_image_override, fcg_image_pull_policy,
                     admission_control=admission_control_override,
                     image_analyzer=image_analyzer_override)
+    secret = extract_credentials(fd, warnings)
 
     if warnings:
         print("\nMIGRATION WARNINGS — review these before applying:", file=sys.stderr)
@@ -1481,6 +1640,13 @@ def main() -> None:
         _yaml.dump(fd, f)
 
     print(f"\nMigrated manifest written to: {output_path}")
+
+    if secret is not None:
+        secret_path = secret_manifest_path(output_path)
+        write_secret_manifest(secret, secret_path)
+        print(f"Credentials were moved to a separate Secret manifest: {secret_path} (mode 0600).")
+        print(f"Review it, then apply it BEFORE the FalconDeployment: kubectl apply -f {secret_path}")
+        print("Do not commit it to source control. Delete the file once the Secret is applied.")
 
     show_cluster_resources()
 

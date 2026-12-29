@@ -312,8 +312,27 @@ def test_admission_falcon_overrides_only_differing_keys():
 """)
     fcg = spec["falconClusterGuard"]
     assert fcg["falcon"] == {"trace": "debug", "tags": ["shared"], "billing": "metered"}
-    assert fcg["controller"]["falcon"] == {"provisioning_token": "abcd1234", "trace": "none"}
+    # The provisioning token is no longer a per-component override: extract_credentials moves it into the Secret.
+    assert fcg["controller"]["falcon"] == {"trace": "none"}
     assert not any("falcon." in w for w in warnings)
+
+
+def test_admission_provisioning_token_is_not_an_override_and_goes_to_the_secret():
+    # Catches: a provisioning token surviving as a falconClusterGuard.controller.falcon override.
+    doc = make_deployment("""\
+  deployNodeSensor: true
+  falconNodeSensor:
+    installNamespace: falcon-system
+  deployAdmissionController: true
+  falconAdmission:
+    falcon:
+      provisioning_token: abcd1234
+""")
+    warnings: list = []
+    migrate(doc, warnings, collect_credentials=True)
+    secret = extract_credentials(doc, warnings)
+    assert "provisioning_token" not in yaml_dump(doc)
+    assert secret["stringData"]["falcon-provisioning-token"] == "abcd1234"
 
 
 def test_admission_falcon_unset_trace_keeps_crd_default():
@@ -377,7 +396,10 @@ def test_assemble_fd_top_level_credentials_win_over_crd_key_by_key():
     crs = {"FalconNodeSensor": load("falcon_api:\n  client_id: from-cr\n  client_secret: cr-secret-value")}
     warnings = []
     result = assemble(fd_doc, crs, "falcon", warnings)
-    assert result["spec"]["falcon_api"] == {"client_id": "from-fd", "client_secret": "cr-secret-value"}
+    secret = extract_credentials(result, warnings)
+    # The FalconDeployment value wins, key by key, and neither value stays in the manifest.
+    assert secret["stringData"] == {"falcon-client-id": "from-fd", "falcon-client-secret": "cr-secret-value"}
+    assert "falcon_api" not in result["spec"] or "client_id" not in result["spec"]["falcon_api"]
     assert any("FalconNodeSensor.falcon_api.client_id was not copied" in w for w in warnings)
 
 
@@ -1642,7 +1664,9 @@ def test_assemble_fd_shared_field_wins_over_crd():
     crs = {"FalconNodeSensor": _make_cr_spec("falcon_api:\n  client_id: from-standalone\ninstallNamespace: ns")}
     warnings = []
     result = assemble(fd_doc, crs, "falcon", warnings)
-    assert result["spec"]["falcon_api"]["client_id"] == "from-fd"
+    secret = extract_credentials(result, warnings)
+    assert secret["stringData"]["falcon-client-id"] == "from-fd"
+    assert "client_id" not in yaml_dump(result)
     assert "falcon_api" not in result["spec"]["falconClusterGuard"]
 
 
@@ -2347,7 +2371,9 @@ def test_e2e_scenario1_crds_only():
     assert result["spec"]["deployNodeSensor"] is False
     assert result["spec"]["deployAdmissionController"] is False
     assert fcg["installNamespace"] == "falcon-system"
-    assert result["spec"]["falcon_api"]["client_id"] == "abc"
+    secret = extract_credentials(result, [])
+    assert secret["stringData"]["falcon-client-id"] == "abc"
+    assert "client_id" not in yaml_dump(result)
     assert "falcon_api" not in fcg
     assert "backend" not in fcg["nodeSensor"]
     assert fcg["controller"]["failurePolicy"] == "Ignore"
@@ -2374,7 +2400,9 @@ def test_e2e_scenario2_fd_only():
     result = assemble(fd_doc, {}, "falcon", warnings)
     fcg = result["spec"]["falconClusterGuard"]
     assert result["spec"]["deployClusterGuard"] is True
-    assert result["spec"]["falcon_api"]["client_id"] == "from-fd"
+    secret = extract_credentials(result, [])
+    assert secret["stringData"]["falcon-client-id"] == "from-fd"
+    assert "client_id" not in yaml_dump(result)
     assert "falcon_api" not in fcg
     assert fcg["installNamespace"] == "falcon-system"
     assert "backend" not in fcg["nodeSensor"]
@@ -2406,7 +2434,9 @@ def test_e2e_scenario3_fd_plus_crds_precedence():
 
     assert fcg["installNamespace"] == "from-fd"
     assert "backend" not in fcg["nodeSensor"]
-    assert spec["falcon_api"]["client_id"] == "fd-api-key"
+    secret = extract_credentials(result, [])
+    assert secret["stringData"]["falcon-client-id"] == "fd-api-key"
+    assert "client_id" not in yaml_dump(result)
     assert "falcon_api" not in fcg
     assert fcg["controller"]["failurePolicy"] == "Ignore"
     assert spec["falconContainerSensor"]["injector"]["listenPort"] == 4433
@@ -2484,3 +2514,192 @@ def test_e2e_scenario4_standalone_iar_cr():
     assert fcg["clusterName"] == "my-cluster"
     assert fcg["imageAnalyzer"]["sizeLimit"] == "30Gi"
     assert fcg["imageAnalyzer"]["debug"] is True
+
+
+# ── credentials move to a Secret the user applies, never into FalconClusterGuard ─────
+
+from migrate_to_clusterguard import extract_credentials, write_secret_manifest  # noqa: E402
+
+FAKE_ID = "fake-client-id-value"
+FAKE_SECRET = "fake-client-secret-value"
+FAKE_TOKEN = "0123abcd"
+FAKE_AIDR = "fake-aidr-value"
+
+
+def migrate_and_extract(spec_yaml: str):
+    doc = make_deployment(spec_yaml)
+    warnings: list = []
+    migrate(doc, warnings, collect_credentials=True)
+    secret = extract_credentials(doc, warnings)
+    return doc, secret, warnings
+
+
+def test_credentials_are_removed_from_every_part_of_the_manifest():
+    # Catches: a credential surviving anywhere in the FalconDeployment, which the CRD would now reject.
+    doc, _, _ = migrate_and_extract(f"""\
+  falcon_api:
+    client_id: {FAKE_ID}
+    client_secret: {FAKE_SECRET}
+    cloud_region: us-1
+  falconNodeSensor:
+    installNamespace: falcon-system
+    falcon:
+      provisioning_token: {FAKE_TOKEN}
+  falconContainerSensor:
+    installNamespace: falcon-system
+    injector:
+      aitap:
+        aidrCollectorApiToken: {FAKE_AIDR}
+""")
+    text = yaml_dump(doc)
+    for value in (FAKE_ID, FAKE_SECRET, FAKE_TOKEN, FAKE_AIDR):
+        assert value not in text
+    assert "client_id" not in text and "client_secret" not in text and "provisioning_token" not in text
+    assert doc["spec"]["falcon_api"]["cloud_region"] == "us-1", "non-credential settings stay"
+
+
+def yaml_dump(doc) -> str:
+    import io
+    buf = io.StringIO()
+    YAML().dump(doc, buf)
+    return buf.getvalue()
+
+
+def test_secret_document_holds_the_credentials_in_the_install_namespace():
+    _, secret, _ = migrate_and_extract(f"""\
+  falcon_api:
+    client_id: {FAKE_ID}
+    client_secret: {FAKE_SECRET}
+  falconNodeSensor:
+    installNamespace: falcon-system
+    falcon:
+      provisioning_token: {FAKE_TOKEN}
+""")
+    assert secret["kind"] == "Secret"
+    assert secret["metadata"]["name"] == "falcon-credentials"
+    assert secret["metadata"]["namespace"] == "falcon-system"
+    assert secret["stringData"] == {
+        "falcon-client-id": FAKE_ID, "falcon-client-secret": FAKE_SECRET, "falcon-provisioning-token": FAKE_TOKEN,
+    }
+
+
+def test_falcon_secret_points_at_the_new_secret_without_a_namespace():
+    # Catches: a falconSecret.namespace, which must equal installNamespace or be left out.
+    doc, _, _ = migrate_and_extract(f"""\
+  falcon_api:
+    client_id: {FAKE_ID}
+    client_secret: {FAKE_SECRET}
+  falconSecret:
+    enabled: true
+    namespace: falcon-secrets
+    secretName: old-secret
+""")
+    fs = doc["spec"]["falconSecret"]
+    assert fs["enabled"] is True
+    assert "namespace" not in fs
+    assert fs["secretName"] == "old-secret", "an existing falconSecret keeps its name"
+
+
+def test_falcon_secret_is_enabled_when_credentials_were_inline():
+    doc, secret, _ = migrate_and_extract(f"""\
+  falcon_api:
+    client_id: {FAKE_ID}
+    client_secret: {FAKE_SECRET}
+""")
+    assert doc["spec"]["falconSecret"] == {"enabled": True, "secretName": "falcon-credentials"}
+    assert secret is not None
+
+
+def test_no_secret_when_the_manifest_has_no_inline_credentials():
+    doc, secret, warnings = migrate_and_extract("  falcon_api:\n    cloud_region: us-1\n")
+    assert secret is None
+    assert not any("Secret" in w for w in warnings)
+
+
+def test_warnings_name_the_fields_and_never_print_a_value():
+    _, _, warnings = migrate_and_extract(f"""\
+  falcon_api:
+    client_id: {FAKE_ID}
+    client_secret: {FAKE_SECRET}
+""")
+    joined = "\n".join(warnings)
+    assert "falcon-client-id" in joined and "falcon-client-secret" in joined
+    for value in (FAKE_ID, FAKE_SECRET):
+        assert value not in joined
+
+
+def test_secret_is_written_to_a_separate_file_readable_only_by_the_owner(tmp_path, capsys):
+    _, secret, _ = migrate_and_extract(f"""\
+  falcon_api:
+    client_id: {FAKE_ID}
+    client_secret: {FAKE_SECRET}
+""")
+    path = tmp_path / "falcon-deployment-secret.yaml"
+    write_secret_manifest(secret, str(path))
+    assert (path.stat().st_mode & 0o777) == 0o600
+    assert FAKE_SECRET in path.read_text()
+    out = capsys.readouterr()
+    assert FAKE_ID not in out.out + out.err and FAKE_SECRET not in out.out + out.err, "values are never printed"
+
+
+def test_secret_file_is_created_owner_only_even_with_a_permissive_umask(tmp_path):
+    # Catches: creating the credential file world-readable and tightening it afterwards.
+    _, secret, _ = migrate_and_extract(f"  falcon_api:\n    client_id: {FAKE_ID}\n    client_secret: {FAKE_SECRET}\n")
+    old = os.umask(0)
+    try:
+        path = tmp_path / "new-secret.yaml"
+        write_secret_manifest(secret, str(path))
+    finally:
+        os.umask(old)
+    assert (path.stat().st_mode & 0o777) == 0o600
+
+
+def test_secret_file_is_tightened_when_it_already_exists_with_a_wider_mode(tmp_path):
+    path = tmp_path / "secret.yaml"
+    path.write_text("old")
+    os.chmod(path, 0o666)
+    _, secret, _ = migrate_and_extract(f"  falcon_api:\n    client_id: {FAKE_ID}\n    client_secret: {FAKE_SECRET}\n")
+    write_secret_manifest(secret, str(path))
+    assert (path.stat().st_mode & 0o777) == 0o600
+
+
+def test_first_deployed_component_wins_for_the_secret_value():
+    _, secret, _ = migrate_and_extract(f"""\
+  deployNodeSensor: true
+  deployAdmissionController: true
+  falconNodeSensor:
+    falcon_api:
+      client_id: {FAKE_ID}
+  falconAdmission:
+    falcon_api:
+      client_id: other-id-value
+""")
+    assert secret["stringData"]["falcon-client-id"] == FAKE_ID
+
+
+def test_main_writes_the_secret_next_to_the_output_and_prints_no_value(tmp_path, monkeypatch, capsys):
+    src = tmp_path / "fd.yaml"
+    src.write_text(f"""\
+apiVersion: falcon.crowdstrike.com/v1alpha1
+kind: FalconDeployment
+metadata:
+  name: falcon
+spec:
+  falcon_api:
+    client_id: {FAKE_ID}
+    client_secret: {FAKE_SECRET}
+    cloud_region: us-1
+  falconNodeSensor:
+    installNamespace: falcon-system
+""")
+    out = tmp_path / "out.yaml"
+    monkeypatch.setattr(sys, "argv", ["migrate", str(src), "-o", str(out)])
+    main()
+    secret_file = tmp_path / "out-secret.yaml"
+    assert secret_file.exists()
+    assert (secret_file.stat().st_mode & 0o777) == 0o600
+    assert FAKE_SECRET not in out.read_text()
+    captured = capsys.readouterr()
+    for value in (FAKE_ID, FAKE_SECRET):
+        assert value not in captured.out + captured.err
+    assert "out-secret.yaml" in captured.out

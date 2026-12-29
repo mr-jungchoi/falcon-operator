@@ -4,11 +4,14 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
+	"sync"
 	"time"
 
 	falconv1alpha1 "github.com/crowdstrike/falcon-operator/api/falcon/v1alpha1"
 	k8sutils "github.com/crowdstrike/falcon-operator/internal/controller/common"
 	"github.com/crowdstrike/falcon-operator/internal/controller/common/sensorversion"
+	"github.com/crowdstrike/falcon-operator/internal/controller/secretwatch"
 	"github.com/crowdstrike/falcon-operator/pkg/aws"
 	"github.com/crowdstrike/falcon-operator/pkg/common"
 	"github.com/crowdstrike/falcon-operator/version"
@@ -24,8 +27,10 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -33,18 +38,24 @@ import (
 // FalconContainerReconciler reconciles a FalconContainer object
 type FalconContainerReconciler struct {
 	client.Client
-	Reader          client.Reader
-	Log             logr.Logger
-	Scheme          *runtime.Scheme
-	RestConfig      *rest.Config
-	OpenShift       bool
+	Reader     client.Reader
+	Log        logr.Logger
+	Scheme     *runtime.Scheme
+	RestConfig *rest.Config
+	OpenShift  bool
+	Recorder   events.EventRecorder
+	// SecretCache is a metadata-only cache of every Secret. When set, the controller reconciles a resource when the
+	// Secret named by its falconSecret, or its AI-DR Secret, is written.
+	SecretCache     cache.Cache
 	reconcileObject func(client.Object)
 	tracker         sensorversion.Tracker
+	unsupported     k8sutils.UnsupportedFieldsReporter
+	warnedExtraEnv  sync.Map
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *FalconContainerReconciler) SetupWithManager(mgr ctrl.Manager, tracker sensorversion.Tracker) error {
-	containerController, err := ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&falconv1alpha1.FalconContainer{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Namespace{}).
@@ -53,8 +64,11 @@ func (r *FalconContainerReconciler) SetupWithManager(mgr ctrl.Manager, tracker s
 		Owns(&corev1.Service{}).
 		Owns(&corev1.ServiceAccount{}).
 		Owns(&rbacv1.ClusterRoleBinding{}).
-		Owns(&arv1.MutatingWebhookConfiguration{}).
-		Build(r)
+		Owns(&arv1.MutatingWebhookConfiguration{})
+	if r.SecretCache != nil {
+		b = b.WatchesRawSource(secretwatch.Source(r.SecretCache, secretwatch.Containers(mgr.GetClient())))
+	}
+	containerController, err := b.Build(r)
 	if err != nil {
 		return err
 	}
@@ -80,6 +94,7 @@ func (r *FalconContainerReconciler) GetK8sReader() client.Reader {
 //+kubebuilder:rbac:groups=falcon.crowdstrike.com,resources=falconcontainers/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=falcon.crowdstrike.com,resources=falconcontainers/finalizers,verbs=get;update;patch
 
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=image.openshift.io,resources=imagestreams,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;delete
@@ -112,6 +127,14 @@ func (r *FalconContainerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			log.Info("FalconContainer resource not found. Ignoring since object must be deleted")
 			return ctrl.Result{}, nil
 		}
+		return ctrl.Result{}, err
+	}
+
+	// Before the falconSecret Secret is read and before any workload is touched. A resource that is being deleted, or
+	// owned by a FalconDeployment, is not stopped here.
+	if err := r.unsupported.Check(ctx, r.Client, log, r.Recorder, falconContainer, &falconContainer.Status.Conditions,
+		append(k8sutils.InlineSecretFields(falconContainer.Spec.FalconAPI, &falconContainer.Spec.Falcon),
+			k8sutils.AITapInlineSecretFields(falconContainer.Spec.Injector.AITap)...)); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -159,17 +182,25 @@ func (r *FalconContainerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 
+	// The Secret lives in installNamespace, which the user creates before the resource. It is read before anything is
+	// created or changed, so a missing Secret never leaves an injector whose pods cannot start. The values stay in
+	// secretData for this reconcile and are never written to the resource.
+	secretData, stopForSecret, err := k8sutils.ResolveFalconSecret(ctx, r.Client, r.Reader, log, r.Recorder, falconContainer,
+		&falconContainer.Status.Conditions, falconContainer.Spec.FalconSecret, falconContainer.Spec.InstallNamespace,
+		func(d *k8sutils.FalconSecretData) bool { return containerNeedsAPI(falconContainer, d) })
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if stopForSecret {
+		return ctrl.Result{}, nil
+	}
+
 	if _, err := r.reconcileNamespace(ctx, log, falconContainer); err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to reconcile namespace: %v", err)
 	}
 
-	if shouldTrackSensorVersions(falconContainer) {
-		falconApiConfig, apiConfigErr := r.falconApiConfig(ctx, falconContainer)
-		if apiConfigErr != nil {
-			return ctrl.Result{}, apiConfigErr
-		}
-
-		getSensorVersion := sensorversion.NewFalconCloudQuery(falcon.SidecarSensor, falconApiConfig)
+	if apiConfig := secretData.APIConfig(containerCloudRegion(falconContainer), ""); shouldTrackSensorVersions(falconContainer) && apiConfig != nil {
+		getSensorVersion := sensorversion.NewFalconCloudQuery(falcon.SidecarSensor, apiConfig)
 		r.tracker.Track(req.NamespacedName, getSensorVersion, r.reconcileObjectWithName, falconContainer.Spec.Advanced.IsAutoUpdatingForced())
 	} else {
 		r.tracker.StopTracking(req.NamespacedName)
@@ -257,13 +288,20 @@ func (r *FalconContainerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 
-	if _, err = r.reconcileAITapSecrets(ctx, log, falconContainer); err != nil {
-		statusErr := r.StatusUpdate(ctx, req, log, falconContainer, falconv1alpha1.ConditionFailed, metav1.ConditionFalse, "Reconciling", fmt.Sprintf("failed to reconcile AITap AI-DR Secrets: %v", err))
+	missingAITap, err := r.reconcileAITapSecrets(ctx, log, falconContainer)
+	if err != nil {
+		statusErr := r.StatusUpdate(ctx, req, log, falconContainer, falconv1alpha1.ConditionFailed, metav1.ConditionFalse, "Reconciling", fmt.Sprintf("failed to validate the AITap AI-DR configuration: %v", err))
 		if statusErr != nil {
 			return ctrl.Result{}, statusErr
 		}
-		return ctrl.Result{}, fmt.Errorf("failed to reconcile AITap AI-DR Secrets: %v", err)
+		return ctrl.Result{}, fmt.Errorf("failed to validate the AITap AI-DR configuration: %v", err)
 	}
+	if len(missingAITap) > 0 && r.Recorder != nil {
+		r.Recorder.Eventf(falconContainer, nil, corev1.EventTypeWarning, "AITapSecretMissing", "Reconcile",
+			"AI-DR Secret %q does not exist in namespace(s) %s; create it there with the key .collector-aidr-token",
+			falconContainer.Spec.Injector.AITap.SecretName(), strings.Join(missingAITap, ", "))
+	}
+	r.warnAdditionalEnv(falconContainer)
 
 	if _, err := r.reconcileServiceAccount(ctx, log, falconContainer); err != nil {
 		err = r.StatusUpdate(ctx, req, log, falconContainer, falconv1alpha1.ConditionFailed, metav1.ConditionFalse, "Reconciling", fmt.Sprintf("failed to reconcile Service Account: %v", err))
@@ -298,13 +336,12 @@ func (r *FalconContainerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, fmt.Errorf("CA bundle not present in injector TLS Secret")
 	}
 
-	if falconContainer.Spec.FalconSecret.Enabled {
-		if err = r.injectFalconSecretData(ctx, falconContainer, log); err != nil {
-			return ctrl.Result{}, err
-		}
+	cid, err := r.resolveCID(ctx, falconContainer, secretData)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
-	if _, err = r.reconcileConfigMap(ctx, log, falconContainer); err != nil {
+	if _, err = r.reconcileConfigMap(ctx, log, falconContainer, cid); err != nil {
 		err = r.StatusUpdate(ctx, req, log, falconContainer, falconv1alpha1.ConditionFailed, metav1.ConditionFalse, "Reconciling", fmt.Sprintf("failed to reconcile injector ConfigMap: %v", err))
 		if err != nil {
 			return ctrl.Result{}, err
@@ -312,7 +349,7 @@ func (r *FalconContainerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, fmt.Errorf("failed to reconcile injector ConfigMap: %v", err)
 	}
 
-	if _, err = r.reconcileDeployment(ctx, log, falconContainer); err != nil {
+	if _, err = r.reconcileDeployment(ctx, log, falconContainer, secretData); err != nil {
 		err = r.StatusUpdate(ctx, req, log, falconContainer, falconv1alpha1.ConditionFailed, metav1.ConditionFalse, "Reconciling", fmt.Sprintf("failed to reconcile injector Deployment: %v", err))
 		if err != nil {
 			return ctrl.Result{}, err
@@ -393,10 +430,42 @@ func (r *FalconContainerReconciler) reconcileObjectWithName(ctx context.Context,
 	return nil
 }
 
-func (r *FalconContainerReconciler) injectFalconSecretData(ctx context.Context, falconContainer *falconv1alpha1.FalconContainer, logger logr.Logger) error {
-	logger.Info("injecting Falcon secret data into Spec.Falcon and Spec.FalconAPI - sensitive manifest values will be overwritten with values in k8s secret")
+// warnAdditionalEnv tells the user, once per generation, that FALCONCTL_OPT_PROVISIONING_TOKEN in
+// injector.additionalEnvironmentVariables is ignored, because the token is read from the falconSecret Secret.
+func (r *FalconContainerReconciler) warnAdditionalEnv(falconContainer *falconv1alpha1.FalconContainer) {
+	extra := falconContainer.Spec.Injector.AdditionalEnvironmentVariables
+	if extra == nil || r.Recorder == nil {
+		return
+	}
+	for k := range *extra {
+		if !strings.EqualFold(k, common.ProvisioningTokenEnv) {
+			continue
+		}
+		if gen, ok := r.warnedExtraEnv.Load(falconContainer.UID); ok && gen == falconContainer.Generation {
+			return
+		}
+		r.warnedExtraEnv.Store(falconContainer.UID, falconContainer.Generation)
+		r.Recorder.Eventf(falconContainer, nil, corev1.EventTypeWarning, "UnsupportedEnvironmentVariable", "Reconcile",
+			"injector.additionalEnvironmentVariables %s is ignored; set falcon-provisioning-token in the falconSecret Secret instead", common.ProvisioningTokenEnv)
+		return
+	}
+}
 
-	return k8sutils.InjectFalconSecretData(ctx, r, falconContainer)
+// containerNeedsAPI reports whether this reconcile must call the Falcon API: to look up the CID, or to find the image
+// and pull token when no image is set.
+func containerNeedsAPI(falconContainer *falconv1alpha1.FalconContainer, d *k8sutils.FalconSecretData) bool {
+	cidKnown := falconContainer.Spec.Falcon.CID != nil || (falconContainer.Spec.FalconAPI != nil && falconContainer.Spec.FalconAPI.CID != nil) || d.CID != nil
+	if !cidKnown {
+		return true
+	}
+	return (falconContainer.Spec.Image == nil || *falconContainer.Spec.Image == "") && os.Getenv("RELATED_IMAGE_SIDECAR_SENSOR") == ""
+}
+
+func containerCloudRegion(falconContainer *falconv1alpha1.FalconContainer) string {
+	if falconContainer.Spec.FalconAPI != nil {
+		return falconContainer.Spec.FalconAPI.CloudRegion
+	}
+	return ""
 }
 
 func shouldTrackSensorVersions(obj *falconv1alpha1.FalconContainer) bool {

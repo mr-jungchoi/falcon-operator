@@ -471,6 +471,8 @@ func (a *ClusterGuardController) apiCAVolumeSource(defaultMode *int32) *corev1.S
 
 func (a *ClusterGuardController) reconcileDeployment(ctx context.Context) error {
 	dep := a.Deployment()
+	// The pods read the provisioning token from the falconSecret Secret and roll when it changes.
+	k8sutils.ApplyFalconSecret(&dep.Spec.Template, a.cfg.FalconSecret, k8sutils.SecretEnvProvisioningToken)
 
 	// Inject operator proxy env vars into the desired spec containers before create/update.
 	if len(proxy.ReadProxyVarsFromEnv()) > 0 {
@@ -669,6 +671,13 @@ func (a *ClusterGuardController) reconcileDeployment(ctx context.Context) error 
 		if !equality.Semantic.DeepEqual(dep.Spec.Template.Spec.Volumes, existing.Spec.Template.Spec.Volumes) {
 			a.r.GetLog().V(1).Info("Updating FalconClusterGuard Deployment: Volumes changed")
 			existing.Spec.Template.Spec.Volumes = dep.Spec.Template.Spec.Volumes
+			updated = true
+		}
+
+		// The token reference and the Secret version are compared, so a Deployment an older operator created, which read
+		// the token from the ConfigMap, is updated in place and its pods roll.
+		if k8sutils.SyncFalconSecret(&existing.Spec.Template, &dep.Spec.Template, []string{pkgcommon.ProvisioningTokenEnv}) {
+			a.r.GetLog().V(1).Info("Updating FalconClusterGuard Deployment: falconSecret references changed")
 			updated = true
 		}
 

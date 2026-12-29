@@ -21,7 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
-func TestSetFinalizerDoesNotPersistInjectedSpec(t *testing.T) {
+func TestSetFinalizerDoesNotPersistInMemorySpecChanges(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	_ = falconv1alpha1.AddToScheme(scheme)
@@ -29,7 +29,7 @@ func TestSetFinalizerDoesNotPersistInjectedSpec(t *testing.T) {
 	stored := &falconv1alpha1.FalconClusterGuard{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-fcg"},
 		Spec: falconv1alpha1.FalconClusterGuardSpec{
-			FalconAPI: &falconv1alpha1.FalconClusterGuardFalconAPI{FalconAPI: falconv1alpha1.FalconAPI{CloudRegion: "autodiscover"}},
+			FalconAPI: &falconv1alpha1.FalconClusterGuardFalconAPI{CloudRegion: "autodiscover"},
 		},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stored).Build()
@@ -39,9 +39,8 @@ func TestSetFinalizerDoesNotPersistInjectedSpec(t *testing.T) {
 	if err := c.Get(ctx, types.NamespacedName{Name: "test-fcg"}, fcg); err != nil {
 		t.Fatal(err)
 	}
-	// Simulate injectFalconSecretData populating credentials in memory only.
-	fcg.Spec.FalconAPI.ClientId = "injected-id"
-	fcg.Spec.FalconAPI.ClientSecret = "injected-secret"
+	// An in-memory change to the spec, such as a value filled in while reconciling, must not be sent to the API server.
+	fcg.Spec.FalconAPI.CloudRegion = "us-2"
 
 	get := func() *falconv1alpha1.FalconClusterGuard {
 		t.Helper()
@@ -62,10 +61,10 @@ func TestSetFinalizerDoesNotPersistInjectedSpec(t *testing.T) {
 	if !slices.Contains(fcg.Finalizers, common.FalconFinalizer) {
 		t.Error("expected in-memory finalizers to be updated")
 	}
-	if got.Spec.FalconAPI.ClientId != "" || got.Spec.FalconAPI.ClientSecret != "" {
-		t.Errorf("injected credentials were persisted to the CR spec: %+v", got.Spec.FalconAPI)
+	if got.Spec.FalconAPI.CloudRegion != "autodiscover" {
+		t.Errorf("an in-memory spec change was persisted to the CR spec: %+v", got.Spec.FalconAPI)
 	}
-	if fcg.Spec.FalconAPI.ClientSecret != "injected-secret" {
+	if fcg.Spec.FalconAPI.CloudRegion != "us-2" {
 		t.Error("setFinalizer must not reset the in-memory spec")
 	}
 
@@ -76,8 +75,8 @@ func TestSetFinalizerDoesNotPersistInjectedSpec(t *testing.T) {
 	if slices.Contains(got.Finalizers, common.FalconFinalizer) {
 		t.Errorf("expected finalizer %q to be removed, got %v", common.FalconFinalizer, got.Finalizers)
 	}
-	if got.Spec.FalconAPI.ClientId != "" || got.Spec.FalconAPI.ClientSecret != "" {
-		t.Errorf("injected credentials were persisted to the CR spec: %+v", got.Spec.FalconAPI)
+	if got.Spec.FalconAPI.CloudRegion != "autodiscover" {
+		t.Errorf("an in-memory spec change was persisted to the CR spec: %+v", got.Spec.FalconAPI)
 	}
 }
 

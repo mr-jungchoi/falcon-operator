@@ -90,7 +90,7 @@ func TestNewConfigMapVisibilityVars(t *testing.T) {
 			falconAdmission.Spec.AdmissionConfig.ConfigMapWatcherEnabled = tt.configMapWatcherEnabled
 
 			r := &FalconAdmissionReconciler{}
-			cm, err := r.newConfigMap(context.Background(), "test-config", falconAdmission)
+			cm, err := r.newConfigMap(context.Background(), "test-config", falconAdmission, cid)
 			if err != nil {
 				t.Fatalf("newConfigMap() returned unexpected error: %v", err)
 			}

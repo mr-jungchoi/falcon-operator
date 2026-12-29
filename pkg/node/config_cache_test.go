@@ -142,7 +142,7 @@ func TestNewConfigCache(t *testing.T) {
 	falconNode.Spec.FalconAPI = nil
 	falconNode.Spec.Falcon.CID = &falconCID
 
-	newCache, err := NewConfigCache(context.Background(), &falconNode)
+	newCache, err := NewConfigCache(context.Background(), &falconNode, nil)
 	if err != nil {
 		t.Errorf("NewConfigCache() error: %v", err)
 	}
@@ -152,7 +152,7 @@ func TestNewConfigCache(t *testing.T) {
 	}
 
 	config.nodesensor.Spec.FalconAPI = newTestFalconAPI(&falconCID)
-	newCache, err = NewConfigCache(context.Background(), &falconNode)
+	newCache, err = NewConfigCache(context.Background(), &falconNode, nil)
 	if err != nil {
 		t.Errorf("NewConfigCache() error: %v", err)
 	}
@@ -233,7 +233,7 @@ func TestNewConfigCache_EmptyFalconAPI_DoesNotSetApiConfig(t *testing.T) {
 	node.Spec.FalconAPI = &falconv1alpha1.FalconAPI{}
 	node.Spec.Falcon.CID = &falconCID
 
-	cache, err := NewConfigCache(context.Background(), node)
+	cache, err := NewConfigCache(context.Background(), node, nil)
 	if err != nil {
 		t.Fatalf("NewConfigCache() unexpected error: %v", err)
 	}
@@ -246,9 +246,9 @@ func TestNewConfigCache_EmptyFalconAPI_DoesNotSetApiConfig(t *testing.T) {
 // credentials and no CID returns an error instead of panicking on a nil API config.
 func TestNewConfigCache_NoCredentialsNoCID_ReturnsError(t *testing.T) {
 	node := &falconv1alpha1.FalconNodeSensor{}
-	node.Spec.FalconAPI = &falconv1alpha1.FalconAPI{ClientId: "client-id-only"}
+	node.Spec.FalconAPI = &falconv1alpha1.FalconAPI{}
 
-	_, err := NewConfigCache(context.Background(), node)
+	_, err := NewConfigCache(context.Background(), node, nil)
 	if !errors.Is(err, internalErrors.ErrMissingCIDWithoutFalconAPI) {
 		t.Errorf("NewConfigCache() error = %v, want %v", err, internalErrors.ErrMissingCIDWithoutFalconAPI)
 	}
@@ -260,7 +260,7 @@ func TestNewConfigCache_UncredentialedFalconAPICID_UsesCID(t *testing.T) {
 	node := &falconv1alpha1.FalconNodeSensor{}
 	node.Spec.FalconAPI = &falconv1alpha1.FalconAPI{CID: &falconCID}
 
-	cache, err := NewConfigCache(context.Background(), node)
+	cache, err := NewConfigCache(context.Background(), node, nil)
 	if err != nil {
 		t.Fatalf("NewConfigCache() unexpected error: %v", err)
 	}
@@ -374,4 +374,43 @@ func newTestApiConfig() *falcon.ApiConfig {
 
 func stringPointer(s string) *string {
 	return &s
+}
+
+func TestNewConfigCache_UsesAPIConfigFromSecret(t *testing.T) {
+	// Catches: building the API config from inline CR fields, or dropping the one read from the Secret.
+	node := &falconv1alpha1.FalconNodeSensor{}
+	node.Spec.Falcon.CID = &falconCID
+	cfg := &falcon.ApiConfig{ClientId: "secret-id", ClientSecret: "secret-secret"}
+
+	cache, err := NewConfigCache(context.Background(), node, cfg)
+	if err != nil {
+		t.Fatalf("NewConfigCache() unexpected error: %v", err)
+	}
+	if cache.falconApiConfig != cfg {
+		t.Errorf("NewConfigCache() falconApiConfig = %v, want the config read from the Secret", cache.falconApiConfig)
+	}
+}
+
+func TestNewConfigCache_IgnoresInlineCredentials(t *testing.T) {
+	// Catches: an inline client ID and secret still giving API access.
+	node := &falconv1alpha1.FalconNodeSensor{}
+	node.Spec.FalconAPI = &falconv1alpha1.FalconAPI{ClientId: "inline-id", ClientSecret: "inline-secret", CID: &falconCID}
+
+	cache, err := NewConfigCache(context.Background(), node, nil)
+	if err != nil {
+		t.Fatalf("NewConfigCache() unexpected error: %v", err)
+	}
+	if cache.falconApiConfig != nil {
+		t.Errorf("NewConfigCache() falconApiConfig = %v, want nil: inline credentials are not used", cache.falconApiConfig)
+	}
+}
+
+func TestSensorEnvVars_OmitsProvisioningToken(t *testing.T) {
+	// Catches: the ConfigMap data carrying the token.
+	node := &falconv1alpha1.FalconNodeSensor{}
+	node.Spec.Falcon.PToken = "0123abcd"
+	cc := ConfigCache{cid: falconCID, nodesensor: node}
+	if _, ok := cc.SensorEnvVars()["FALCONCTL_OPT_PROVISIONING_TOKEN"]; ok {
+		t.Error("SensorEnvVars() must not include the provisioning token")
+	}
 }

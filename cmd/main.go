@@ -47,6 +47,7 @@ import (
 	falcondeployment "github.com/crowdstrike/falcon-operator/internal/controller/falcon_deployment"
 	imageanalyzercontroller "github.com/crowdstrike/falcon-operator/internal/controller/falcon_image_analyzer"
 	nodecontroller "github.com/crowdstrike/falcon-operator/internal/controller/falcon_node"
+	"github.com/crowdstrike/falcon-operator/internal/controller/secretwatch"
 	"github.com/crowdstrike/falcon-operator/pkg/common"
 	"github.com/crowdstrike/falcon-operator/version"
 	// +kubebuilder:scaffold:imports
@@ -259,46 +260,63 @@ func main() {
 	ctx := ctrl.SetupSignalHandler()
 	tracker := sensorversion.NewTracker(ctx, sensorAutoUpdateInterval)
 
+	// A metadata-only cache of every Secret, so that a Secret the user creates reconciles the resources that name it
+	// without the user labeling it. The manager cache only holds labeled Secrets. The cache holds no Secret data.
+	secretCache, err := secretwatch.New(mgr)
+	if err != nil {
+		setupLog.Error(err, "unable to create the Secret metadata cache")
+		os.Exit(1)
+	}
+
 	if err = (&containercontroller.FalconContainerReconciler{
-		Client:     mgr.GetClient(),
-		Reader:     mgr.GetAPIReader(),
-		Scheme:     mgr.GetScheme(),
-		RestConfig: mgr.GetConfig(),
-		OpenShift:  openShift,
+		Client:      mgr.GetClient(),
+		Reader:      mgr.GetAPIReader(),
+		Scheme:      mgr.GetScheme(),
+		RestConfig:  mgr.GetConfig(),
+		OpenShift:   openShift,
+		Recorder:    mgr.GetEventRecorder("falcon-container-controller"),
+		SecretCache: secretCache,
 	}).SetupWithManager(mgr, tracker); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "FalconContainer")
 		os.Exit(1)
 	}
 	if err = (&nodecontroller.FalconNodeSensorReconciler{
-		Client: mgr.GetClient(),
-		Reader: mgr.GetAPIReader(),
-		Scheme: mgr.GetScheme(),
+		Client:      mgr.GetClient(),
+		Reader:      mgr.GetAPIReader(),
+		Scheme:      mgr.GetScheme(),
+		Recorder:    mgr.GetEventRecorder("falcon-node-sensor-controller"),
+		SecretCache: secretCache,
 	}).SetupWithManager(mgr, tracker); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "FalconNodeSensor")
 		os.Exit(1)
 	}
 	if err = (&admissioncontroller.FalconAdmissionReconciler{
-		Client:    mgr.GetClient(),
-		Reader:    mgr.GetAPIReader(),
-		Scheme:    mgr.GetScheme(),
-		OpenShift: openShift,
+		Client:      mgr.GetClient(),
+		Reader:      mgr.GetAPIReader(),
+		Scheme:      mgr.GetScheme(),
+		OpenShift:   openShift,
+		Recorder:    mgr.GetEventRecorder("falcon-admission-controller"),
+		SecretCache: secretCache,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "FalconAdmission")
 		os.Exit(1)
 	}
 	if err = (&imageanalyzercontroller.FalconImageAnalyzerReconciler{
-		Client:    mgr.GetClient(),
-		Reader:    mgr.GetAPIReader(),
-		Scheme:    mgr.GetScheme(),
-		OpenShift: openShift,
+		Client:      mgr.GetClient(),
+		Reader:      mgr.GetAPIReader(),
+		Scheme:      mgr.GetScheme(),
+		OpenShift:   openShift,
+		Recorder:    mgr.GetEventRecorder("falcon-image-analyzer-controller"),
+		SecretCache: secretCache,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "FalconImageAnalyzer")
 		os.Exit(1)
 	}
 	if err = (&falcondeployment.FalconDeploymentReconciler{
-		Client: mgr.GetClient(),
-		Reader: mgr.GetAPIReader(),
-		Scheme: mgr.GetScheme(),
+		Client:   mgr.GetClient(),
+		Reader:   mgr.GetAPIReader(),
+		Scheme:   mgr.GetScheme(),
+		Recorder: mgr.GetEventRecorder("falcon-deployment-controller"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "FalconDeployment")
 		os.Exit(1)
@@ -309,6 +327,8 @@ func main() {
 		RuntimeScheme:        mgr.GetScheme(),
 		OpenShift:            openShift,
 		CertManagerInstalled: certManager,
+		Recorder:             mgr.GetEventRecorder("falcon-cluster-guard-controller"),
+		SecretCache:          secretCache,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "FalconClusterGuard")
 		os.Exit(1)

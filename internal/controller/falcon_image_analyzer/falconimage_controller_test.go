@@ -173,22 +173,12 @@ var _ = Describe("FalconImageAnalyzer controller", func() {
 			}, 6*time.Second, time.Second).Should(Succeed())
 		})
 
-		It("should correctly handle and inject existing secrets into configmap", func() {
+		It("should read a self-managed Secret in installNamespace without copying it into the ConfigMap", func() {
 			By("Creating test secrets")
 			clientId := "test-client-id"
 			clientSecret := "test-client-secret"
 			secretName := "falcon-secret"
-			testSecretNamespace := "falcon-secret"
-
-			falconSecretNamespace := corev1.Namespace{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      testSecretNamespace,
-					Namespace: testSecretNamespace,
-				},
-			}
-
-			err := k8sClient.Create(ctx, &falconSecretNamespace)
-			Expect(err).To(Not(HaveOccurred()))
+			testSecretNamespace := imageAnalyzerNamespacedName.Namespace
 
 			testSecret := &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
@@ -202,7 +192,7 @@ var _ = Describe("FalconImageAnalyzer controller", func() {
 					"falcon-cid":           falconCID,
 				},
 			}
-			err = k8sClient.Create(ctx, testSecret)
+			err := k8sClient.Create(ctx, testSecret)
 			Expect(err).To(Not(HaveOccurred()))
 
 			By("Creating the FalconImageAnalyzer CR with FalconSecret configured")
@@ -219,7 +209,6 @@ var _ = Describe("FalconImageAnalyzer controller", func() {
 					},
 					FalconSecret: falconv1alpha1.FalconSecret{
 						Enabled:    true,
-						Namespace:  testSecretNamespace,
 						SecretName: secretName,
 					},
 					Image: imageAnalyzerImage,
@@ -285,8 +274,11 @@ var _ = Describe("FalconImageAnalyzer controller", func() {
 				Expect(imageAnalyzerDeployment).To(haveContainerNamed("falcon-image-analyzer"))
 				Expect(imageAnalyzerDeployment).To(haveContainerWithConfigMapEnvFrom("falcon-image-analyzer", falconImageAnalyzer.Name+"-config"))
 				Expect(imageAnalyzerConfigMap.Data["AGENT_CID"]).To(Equal(falconCID))
-				Expect(imageAnalyzerConfigMap.Data["AGENT_CLIENT_ID"]).To(Equal(clientId))
-				Expect(imageAnalyzerConfigMap.Data["AGENT_CLIENT_SECRET"]).To(Equal(clientSecret))
+				Expect(imageAnalyzerConfigMap.Data).NotTo(HaveKey("AGENT_CLIENT_ID"))
+				Expect(imageAnalyzerConfigMap.Data).NotTo(HaveKey("AGENT_CLIENT_SECRET"))
+				for _, v := range imageAnalyzerConfigMap.Data {
+					Expect(v).NotTo(Or(Equal(clientId), Equal(clientSecret)))
+				}
 
 				return nil
 			}, 10*time.Second, time.Second).Should(Succeed())
@@ -313,9 +305,7 @@ var _ = Describe("FalconImageAnalyzer controller", func() {
 				Spec: falconv1alpha1.FalconImageAnalyzerSpec{
 					InstallNamespace: imageAnalyzerNamespacedName.Namespace,
 					FalconAPI: &falconv1alpha1.FalconAPI{
-						ClientId:     "test-client-id",
-						ClientSecret: "test-client-secret",
-						CloudRegion:  "us-1",
+						CloudRegion: "us-1",
 					},
 					Registry: falconv1alpha1.RegistrySpec{
 						Type: "crowdstrike",
@@ -373,9 +363,7 @@ var _ = Describe("FalconImageAnalyzer controller", func() {
 				Spec: falconv1alpha1.FalconImageAnalyzerSpec{
 					InstallNamespace: imageAnalyzerNamespacedName.Namespace,
 					FalconAPI: &falconv1alpha1.FalconAPI{
-						ClientId:     "test-client-id",
-						ClientSecret: "test-client-secret",
-						CloudRegion:  "us-1",
+						CloudRegion: "us-1",
 					},
 					Registry: falconv1alpha1.RegistrySpec{
 						Type: "crowdstrike",
@@ -446,9 +434,7 @@ var _ = Describe("FalconImageAnalyzer controller", func() {
 				Spec: falconv1alpha1.FalconImageAnalyzerSpec{
 					InstallNamespace: imageAnalyzerNamespacedName.Namespace,
 					FalconAPI: &falconv1alpha1.FalconAPI{
-						ClientId:     "test-client-id",
-						ClientSecret: "test-client-secret",
-						CloudRegion:  "us-1",
+						CloudRegion: "us-1",
 					},
 					Registry: falconv1alpha1.RegistrySpec{
 						Type: "crowdstrike",
@@ -534,9 +520,7 @@ var _ = Describe("FalconImageAnalyzer controller", func() {
 				Spec: falconv1alpha1.FalconImageAnalyzerSpec{
 					InstallNamespace: imageAnalyzerNamespacedName.Namespace,
 					FalconAPI: &falconv1alpha1.FalconAPI{
-						ClientId:     "test-client-id",
-						ClientSecret: "test-client-secret",
-						CloudRegion:  "us-1",
+						CloudRegion: "us-1",
 					},
 					Registry: falconv1alpha1.RegistrySpec{
 						Type: "crowdstrike",
@@ -592,9 +576,7 @@ var _ = Describe("FalconImageAnalyzer controller", func() {
 				Spec: falconv1alpha1.FalconImageAnalyzerSpec{
 					InstallNamespace: imageAnalyzerNamespacedName.Namespace,
 					FalconAPI: &falconv1alpha1.FalconAPI{
-						ClientId:     "test-client-id",
-						ClientSecret: "test-client-secret",
-						CloudRegion:  "us-1",
+						CloudRegion: "us-1",
 					},
 					Registry: falconv1alpha1.RegistrySpec{
 						Type: "crowdstrike",
@@ -680,9 +662,7 @@ var _ = Describe("FalconImageAnalyzer controller", func() {
 				Spec: falconv1alpha1.FalconImageAnalyzerSpec{
 					InstallNamespace: imageAnalyzerNamespacedName.Namespace,
 					FalconAPI: &falconv1alpha1.FalconAPI{
-						ClientId:     "test-client-id",
-						ClientSecret: "test-client-secret",
-						CloudRegion:  "us-1",
+						CloudRegion: "us-1",
 					},
 					Registry: falconv1alpha1.RegistrySpec{
 						Type: "crowdstrike",

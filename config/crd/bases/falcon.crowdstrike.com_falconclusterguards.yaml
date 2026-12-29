@@ -204,12 +204,6 @@ spec:
                         - default
                         - metered
                         type: string
-                      provisioning_token:
-                        description: |-
-                          Installation token that prevents unauthorized hosts from being accidentally or maliciously added to your customer ID (CID).
-                          Not replaced by the FalconSecret, which only sets the top-level provisioning token.
-                        pattern: ^[0-9a-fA-F]{8}$
-                        type: string
                       tags:
                         description: |-
                           Sensor grouping tags are optional, user-defined identifiers that can used to group and filter hosts. Allowed characters: all alphanumerics, '/', '-', and '_'.
@@ -864,12 +858,6 @@ spec:
                     description: Falcon Customer ID (CID)
                     pattern: ^[0-9a-fA-F]{32}-[0-9a-fA-F]{2}$
                     type: string
-                  provisioning_token:
-                    description: Installation token that prevents unauthorized hosts
-                      from being accidentally or maliciously added to your customer
-                      ID (CID).
-                    pattern: ^[0-9a-fA-F]{8}$
-                    type: string
                   tags:
                     description: 'Sensor grouping tags are optional, user-defined
                       identifiers that can used to group and filter hosts. Allowed
@@ -891,8 +879,9 @@ spec:
               falcon_api:
                 description: |-
                   FalconAPI configures connection from your local Falcon operator to CrowdStrike Falcon platform.
+                  The API client ID and secret are provided only through the falconSecret Secret.
 
-                  When configured, it will pull the sensor from registry.crowdstrike.com and deploy the appropriate sensor to the cluster.
+                  When falconSecret is enabled, it will pull the sensor from registry.crowdstrike.com and deploy the appropriate sensor to the cluster.
 
                   If using the API is not desired, the sensor can be manually configured by setting the Image field.
                 properties:
@@ -900,12 +889,6 @@ spec:
                     description: Falcon Customer ID (CID) Override (optional, default
                       is derived from the API Key pair)
                     pattern: ^[0-9a-fA-F]{32}-[0-9a-fA-F]{2}$
-                    type: string
-                  client_id:
-                    description: Falcon OAuth2 API Client ID
-                    type: string
-                  client_secret:
-                    description: Falcon OAuth2 API Client Secret
                     type: string
                   cloud_region:
                     default: autodiscover
@@ -931,8 +914,9 @@ spec:
                 default:
                   enabled: false
                 description: |-
-                  FalconSecret config is used to inject k8s secrets with sensitive data for the FalconAPI.
-                  The following Falcon values are supported by k8s secret injection:
+                  FalconSecret names a Secret that you create in installNamespace. It is the only way to provide the Falcon API
+                  client ID and secret and the provisioning token to FalconClusterGuard; none of them can be set in this resource.
+                  The following keys are read from the Secret:
                     falcon-client-id
                     falcon-client-secret
                     falcon-cid
@@ -940,14 +924,16 @@ spec:
                 properties:
                   enabled:
                     default: false
-                    description: Enable injecting sensitive Falcon values from existing
-                      k8s secret
+                    description: Enable reading the Falcon credentials from a Secret
+                      that you manage.
                     type: boolean
                   namespace:
-                    description: Namespace where the Falcon k8s secret is located.
+                    description: 'Deprecated: the Secret is always read from installNamespace.
+                      When set, it must equal installNamespace.'
                     type: string
                   secretName:
-                    description: SecretName of the existing Falcon k8s secret
+                    description: SecretName of the Secret in installNamespace that
+                      holds the Falcon credentials.
                     type: string
                 required:
                 - enabled
@@ -1555,12 +1541,6 @@ spec:
                         - default
                         - metered
                         type: string
-                      provisioning_token:
-                        description: |-
-                          Installation token that prevents unauthorized hosts from being accidentally or maliciously added to your customer ID (CID).
-                          Not replaced by the FalconSecret, which only sets the top-level provisioning token.
-                        pattern: ^[0-9a-fA-F]{8}$
-                        type: string
                       tags:
                         description: |-
                           Sensor grouping tags are optional, user-defined identifiers that can used to group and filter hosts. Allowed characters: all alphanumerics, '/', '-', and '_'.
@@ -2053,6 +2033,13 @@ spec:
                   starts with this version is used; the newest tag is used when it is not set. Ignored when the image is not discovered.
                 type: string
             type: object
+            x-kubernetes-validations:
+            - message: 'falconSecret.namespace must equal installNamespace: the Secret
+                is read from installNamespace, so create it there and remove falconSecret.namespace'
+              rule: '!has(self.falconSecret) || !has(self.falconSecret.enabled) ||
+                !self.falconSecret.enabled || !has(self.falconSecret.__namespace__)
+                || size(self.falconSecret.__namespace__) == 0 || (has(self.installNamespace)
+                && self.falconSecret.__namespace__ == self.installNamespace)'
           status:
             description: status defines the observed state of FalconClusterGuard
             properties:

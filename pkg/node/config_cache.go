@@ -29,20 +29,17 @@ type ConfigCache struct {
 	falconApiConfig *falcon.ApiConfig
 }
 
-func NewConfigCache(ctx context.Context, nodesensor *falconv1alpha1.FalconNodeSensor) (*ConfigCache, error) {
+// NewConfigCache builds the node sensor config. apiConfig is the Falcon API configuration the caller read from the
+// falconSecret Secret, or nil when there is none; credentials set in the resource are never used.
+func NewConfigCache(ctx context.Context, nodesensor *falconv1alpha1.FalconNodeSensor, apiConfig *falcon.ApiConfig) (*ConfigCache, error) {
 	var err error
 	cache := ConfigCache{
-		nodesensor: nodesensor,
+		nodesensor:      nodesensor,
+		falconApiConfig: apiConfig,
 	}
 
-	if fa := nodesensor.Spec.FalconAPI; fa != nil {
-		if fa.IsConfigured(nodesensor.GetFalconSecretSpec()) {
-			cache.falconApiConfig = fa.ApiConfig()
-		}
-
-		if fa.CID != nil {
-			cache.cid = *fa.CID
-		}
+	if fa := nodesensor.Spec.FalconAPI; fa != nil && fa.CID != nil {
+		cache.cid = *fa.CID
 	}
 
 	if cache.cid == "" {

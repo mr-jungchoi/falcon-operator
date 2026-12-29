@@ -1,3 +1,14 @@
+# BEFORE applying this resource, create the namespace and a Secret that holds your Falcon API client. The operator
+# and the pods read the Secret directly, and the operator never copies it. Replace the values:
+#
+#   kubectl create namespace falcon-system
+#   kubectl create secret generic falcon-credentials -n falcon-system \
+#     --from-literal=falcon-client-id=<YOUR_CLIENT_ID> \
+#     --from-literal=falcon-client-secret=<YOUR_CLIENT_SECRET>
+#
+# Optional keys in the same Secret: falcon-cid and falcon-provisioning-token.
+# A namespace you create yourself, and your Secret in it, stay when this resource is deleted.
+#
 apiVersion: falcon.crowdstrike.com/v1alpha1
 kind: FalconClusterGuard
 metadata:
@@ -11,9 +22,10 @@ metadata:
     crowdstrike.com/provider: crowdstrike
   name: falcon-clusterguard
 spec:
+  falconSecret:
+    enabled: true
+    secretName: falcon-credentials
   falcon_api:
-    client_id: PLEASE_FILL_IN
-    client_secret: PLEASE_FILL_IN
     cloud_region: autodiscover
   registry:
     type: crowdstrike

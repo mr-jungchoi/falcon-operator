@@ -136,9 +136,9 @@ func (r *FalconAdmissionReconciler) registryUri(ctx context.Context, falconAdmis
 		return fmt.Sprintf("%s.azurecr.io/falcon-kac", *falconAdmission.Spec.Registry.AcrName), nil
 	case falconv1alpha1.RegistryTypeCrowdStrike:
 		if !falconAdmission.Spec.FalconAPI.IsConfigured(falconAdmission.GetFalconSecretSpec()) {
-			return "", fmt.Errorf("falcon_api or falconSecret must be configured when using CrowdStrike registry")
+			return "", fmt.Errorf("falconSecret must be enabled with a Secret in installNamespace when using the CrowdStrike registry")
 		}
-		cloud, err := falconAdmission.Spec.FalconAPI.FalconCloudWithSecret(ctx, r.Reader, falconAdmission.Spec.FalconSecret)
+		cloud, err := falconAdmission.Spec.FalconAPI.FalconCloudWithSecret(ctx, r.Reader, falconAdmission.Spec.FalconSecret, falconAdmission.Spec.InstallNamespace)
 		if err != nil {
 			return "", err
 		}
@@ -174,7 +174,7 @@ func (r *FalconAdmissionReconciler) imageUri(ctx context.Context, falconAdmissio
 	if falconAdmission.Spec.Registry.Type == falconv1alpha1.RegistryTypeCrowdStrike {
 		semver := strings.Split(imageTag, "-")[0]
 		if !falcon_registry.IsMinimumUnifiedSensorVersion(semver, falcon.KacSensor) {
-			cloud, err := falconAdmission.Spec.FalconAPI.FalconCloudWithSecret(ctx, r.Reader, falconAdmission.Spec.FalconSecret)
+			cloud, err := falconAdmission.Spec.FalconAPI.FalconCloudWithSecret(ctx, r.Reader, falconAdmission.Spec.FalconSecret, falconAdmission.Spec.InstallNamespace)
 			if err != nil {
 				return "", err
 			}
@@ -255,7 +255,7 @@ func (r *FalconAdmissionReconciler) falconApiConfig(
 	ctx context.Context,
 	falconAdmission *falconv1alpha1.FalconAdmission,
 ) (*falcon.ApiConfig, error) {
-	cfg, err := falconAdmission.Spec.FalconAPI.ApiConfigWithSecret(ctx, r.Reader, falconAdmission.Spec.FalconSecret)
+	cfg, err := falconAdmission.Spec.FalconAPI.ApiConfigWithSecret(ctx, r.Reader, falconAdmission.Spec.FalconSecret, falconAdmission.Spec.InstallNamespace)
 	cfg.Context = ctx
 	return cfg, err
 }

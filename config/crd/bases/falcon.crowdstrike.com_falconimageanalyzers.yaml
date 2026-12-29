@@ -63,10 +63,14 @@ spec:
                     pattern: ^[0-9a-fA-F]{32}-[0-9a-fA-F]{2}$
                     type: string
                   client_id:
-                    description: Falcon OAuth2 API Client ID
+                    description: |-
+                      Falcon OAuth2 API Client ID.
+                      No longer supported; set falcon-client-id in the falconSecret Secret instead.
                     type: string
                   client_secret:
-                    description: Falcon OAuth2 API Client Secret
+                    description: |-
+                      Falcon OAuth2 API Client Secret.
+                      No longer supported; set falcon-client-secret in the falconSecret Secret instead.
                     type: string
                   cloud_region:
                     default: autodiscover
@@ -82,26 +86,43 @@ spec:
                     - us-gov-2
                     type: string
                 type: object
+                x-kubernetes-validations:
+                - fieldPath: .client_id
+                  message: spec.falcon_api.client_id is no longer supported; set falcon-client-id
+                    in the falconSecret Secret instead
+                  optionalOldSelf: true
+                  rule: '!has(self.client_id) || size(self.client_id) == 0 || (oldSelf.hasValue()
+                    && has(oldSelf.value().client_id) && oldSelf.value().client_id
+                    == self.client_id)'
+                - fieldPath: .client_secret
+                  message: spec.falcon_api.client_secret is no longer supported; set
+                    falcon-client-secret in the falconSecret Secret instead
+                  optionalOldSelf: true
+                  rule: '!has(self.client_secret) || size(self.client_secret) == 0
+                    || (oldSelf.hasValue() && has(oldSelf.value().client_secret) &&
+                    oldSelf.value().client_secret == self.client_secret)'
               falconSecret:
                 default:
                   enabled: false
                 description: |-
-                  FalconSecret config is used to inject k8s secrets with sensitive data for the FalconAPI.
-                  The following Falcon values are supported by k8s secret injection:
-                    falcon-cid
+                  FalconSecret names a Secret that you create in installNamespace. The operator and the pods read the Falcon
+                  credentials from it; the operator never copies them. The following keys are read from the Secret:
                     falcon-client-id
                     falcon-client-secret
+                    falcon-cid
                 properties:
                   enabled:
                     default: false
-                    description: Enable injecting sensitive Falcon values from existing
-                      k8s secret
+                    description: Enable reading the Falcon credentials from a Secret
+                      that you manage.
                     type: boolean
                   namespace:
-                    description: Namespace where the Falcon k8s secret is located.
+                    description: 'Deprecated: the Secret is always read from installNamespace.
+                      When set, it must equal installNamespace.'
                     type: string
                   secretName:
-                    description: SecretName of the existing Falcon k8s secret
+                    description: SecretName of the Secret in installNamespace that
+                      holds the Falcon credentials.
                     type: string
                 required:
                 - enabled
@@ -658,6 +679,13 @@ spec:
                   6.31.0-1409, etc.'
                 type: string
             type: object
+            x-kubernetes-validations:
+            - message: 'falconSecret.namespace must equal installNamespace: the Secret
+                is read from installNamespace, so create it there and remove falconSecret.namespace'
+              rule: '!has(self.falconSecret) || !has(self.falconSecret.enabled) ||
+                !self.falconSecret.enabled || !has(self.falconSecret.__namespace__)
+                || size(self.falconSecret.__namespace__) == 0 || (has(self.installNamespace)
+                && self.falconSecret.__namespace__ == self.installNamespace)'
           status:
             description: FalconCRStatus defines the observed state common to all Falcon
               custom resources.

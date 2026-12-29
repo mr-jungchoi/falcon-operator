@@ -58,8 +58,8 @@ func sensorCID(t *testing.T, c client.Client) string {
 
 func TestReconcile_NodeSensorFalconOverridesTopLevel(t *testing.T) {
 	r, c := newNodeSensorOnlyReconciler(t, func(s *falconv1alpha1.FalconClusterGuardSpec) {
-		s.Falcon = falconv1alpha1.FalconSensor{CID: ptr.To(firstCID), Trace: "warn", Tags: []string{"top"}, Billing: "metered"}
-		s.NodeSensor.Falcon = falconv1alpha1.FalconClusterGuardFalconOverrides{Trace: "debug", PToken: "abcd1234"}
+		s.Falcon = falconv1alpha1.FalconClusterGuardFalconSensor{CID: ptr.To(firstCID), Trace: "warn", Tags: []string{"top"}, Billing: "metered"}
+		s.NodeSensor.Falcon = falconv1alpha1.FalconClusterGuardFalconOverrides{Trace: "debug"}
 		s.ClusterGuardControllerConfig.Falcon = falconv1alpha1.FalconClusterGuardFalconOverrides{Tags: []string{"controller"}}
 	})
 	reconcileFCG(t, r, c)
@@ -69,11 +69,10 @@ func TestReconcile_NodeSensorFalconOverridesTopLevel(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]string{
-		"FALCONCTL_OPT_CID":                firstCID,
-		"FALCONCTL_OPT_TRACE":              "debug",
-		"FALCONCTL_OPT_TAGS":               "top",
-		"FALCONCTL_OPT_BILLING":            "metered",
-		"FALCONCTL_OPT_PROVISIONING_TOKEN": "abcd1234",
+		"FALCONCTL_OPT_CID":     firstCID,
+		"FALCONCTL_OPT_TRACE":   "debug",
+		"FALCONCTL_OPT_TAGS":    "top",
+		"FALCONCTL_OPT_BILLING": "metered",
 	}
 	for k, v := range want {
 		if cm.Data[k] != v {
@@ -103,11 +102,11 @@ func TestReconcile_UsesChangedSpecCID(t *testing.T) {
 
 func TestReconcile_UsesChangedFalconSecretCID(t *testing.T) {
 	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "falcon-secret", Namespace: "falcon-secrets"},
+		ObjectMeta: metav1.ObjectMeta{Name: "falcon-secret", Namespace: cmNamespace},
 		Data:       map[string][]byte{"falcon-cid": []byte(firstCID)},
 	}
 	r, c := newNodeSensorOnlyReconciler(t, func(s *falconv1alpha1.FalconClusterGuardSpec) {
-		s.FalconSecret = falconv1alpha1.FalconSecret{Enabled: true, Namespace: secret.Namespace, SecretName: secret.Name}
+		s.FalconSecret = falconv1alpha1.FalconSecret{Enabled: true, SecretName: secret.Name}
 	}, secret)
 	reconcileFCG(t, r, c)
 	if got := sensorCID(t, c); got != firstCID {
@@ -126,12 +125,12 @@ func TestReconcile_UsesChangedFalconSecretCID(t *testing.T) {
 
 func TestReconcile_KeepsSpecCIDWhenFalconSecretHasNone(t *testing.T) {
 	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "falcon-secret", Namespace: "falcon-secrets"},
+		ObjectMeta: metav1.ObjectMeta{Name: "falcon-secret", Namespace: cmNamespace},
 		Data:       map[string][]byte{"falcon-provisioning-token": []byte("token")},
 	}
 	r, c := newNodeSensorOnlyReconciler(t, func(s *falconv1alpha1.FalconClusterGuardSpec) {
 		s.Falcon.CID = ptr.To(firstCID)
-		s.FalconSecret = falconv1alpha1.FalconSecret{Enabled: true, Namespace: secret.Namespace, SecretName: secret.Name}
+		s.FalconSecret = falconv1alpha1.FalconSecret{Enabled: true, SecretName: secret.Name}
 	}, secret)
 	reconcileFCG(t, r, c)
 	if got := sensorCID(t, c); got != firstCID {
@@ -139,13 +138,11 @@ func TestReconcile_KeepsSpecCIDWhenFalconSecretHasNone(t *testing.T) {
 	}
 }
 
-// The fake credentials would fail an API lookup, so this passes only if the spec CID is used as is.
+// The host override would fail an API lookup, so this passes only if the spec CID is used as is.
 func TestReconcile_SpecCIDSkipsAPILookup(t *testing.T) {
 	r, c := newNodeSensorOnlyReconciler(t, func(s *falconv1alpha1.FalconClusterGuardSpec) {
 		s.Falcon.CID = ptr.To(firstCID)
-		s.FalconAPI = &falconv1alpha1.FalconClusterGuardFalconAPI{HostOverride: "http://127.0.0.1:1", FalconAPI: falconv1alpha1.FalconAPI{
-			ClientId: "fake-id", ClientSecret: "fake-secret", CloudRegion: "us-1",
-		}}
+		s.FalconAPI = &falconv1alpha1.FalconClusterGuardFalconAPI{HostOverride: "http://127.0.0.1:1", CloudRegion: "us-1"}
 	})
 	reconcileFCG(t, r, c)
 	if got := sensorCID(t, c); got != firstCID {

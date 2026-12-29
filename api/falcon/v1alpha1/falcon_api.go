@@ -17,6 +17,8 @@ import (
 )
 
 // FalconAPI configures connection from your local Falcon operator to CrowdStrike Falcon platform.
+// +kubebuilder:validation:XValidation:rule="!has(self.client_id) || size(self.client_id) == 0 || (oldSelf.hasValue() && has(oldSelf.value().client_id) && oldSelf.value().client_id == self.client_id)",optionalOldSelf=true,fieldPath=".client_id",message="spec.falcon_api.client_id is no longer supported; set falcon-client-id in the falconSecret Secret instead"
+// +kubebuilder:validation:XValidation:rule="!has(self.client_secret) || size(self.client_secret) == 0 || (oldSelf.hasValue() && has(oldSelf.value().client_secret) && oldSelf.value().client_secret == self.client_secret)",optionalOldSelf=true,fieldPath=".client_secret",message="spec.falcon_api.client_secret is no longer supported; set falcon-client-secret in the falconSecret Secret instead"
 type FalconAPI struct {
 	// Cloud Region defines CrowdStrike Falcon Cloud Region to which the operator will connect and register.
 	// +kubebuilder:validation:Enum=autodiscover;us-1;us-2;us-3;eu-1;us-gov-1;us-gov-2
@@ -24,11 +26,13 @@ type FalconAPI struct {
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="CrowdStrike Falcon Cloud Region",order=3
 	CloudRegion string `json:"cloud_region,omitempty"`
 
-	// Falcon OAuth2 API Client ID
+	// Falcon OAuth2 API Client ID.
+	// No longer supported; set falcon-client-id in the falconSecret Secret instead.
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="Client ID",order=1,xDescriptors="urn:alm:descriptor:com.tectonic.ui:password"
 	ClientId string `json:"client_id,omitempty"`
 
-	// Falcon OAuth2 API Client Secret
+	// Falcon OAuth2 API Client Secret.
+	// No longer supported; set falcon-client-secret in the falconSecret Secret instead.
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="Client Secret",order=2,xDescriptors="urn:alm:descriptor:com.tectonic.ui:password"
 	ClientSecret string `json:"client_secret,omitempty"`
 
@@ -46,10 +50,7 @@ type FalconAPI struct {
 // env var set + !IsConfigured → air-gapped cluster, use the bundled image directly;
 // env var set + IsConfigured  → connected cluster, ignore the env var and call the API.
 func (fa *FalconAPI) IsConfigured(fs FalconSecret) bool {
-	if fa == nil {
-		return fs.Enabled
-	}
-	return (fa.ClientId != "" && fa.ClientSecret != "") || fs.Enabled
+	return fs.Enabled
 }
 
 // RegistryTLSSpec configures TLS for registry pushing
@@ -98,37 +99,26 @@ type RegistrySpec struct {
 	AcrName *string `json:"acr_name,omitempty"`
 }
 
-// ApiConfig generates standard gofalcon library api config
-func (fa *FalconAPI) ApiConfig() *falcon.ApiConfig {
-	return &falcon.ApiConfig{
-		Cloud:             falcon.Cloud(fa.CloudRegion),
-		ClientId:          fa.ClientId,
-		ClientSecret:      fa.ClientSecret,
-		HostOverride:      fa.HostOverride,
-		UserAgentOverride: fmt.Sprintf("falcon-operator/%s", version.Version),
-	}
-}
-
-// ApiConfigWithSecret generates standard gofalcon library api config, with sensitive data injected via a k8s secret
+// ApiConfigWithSecret generates the gofalcon library api config from the falconSecret Secret in installNamespace.
+// The client ID and secret are read into the returned value only; they are never stored on an object.
 func (fa *FalconAPI) ApiConfigWithSecret(
 	ctx context.Context,
 	k8sReader client.Reader,
 	falconSecret FalconSecret,
+	installNamespace string,
 ) (*falcon.ApiConfig, error) {
 	if !falconSecret.Enabled {
 		if fa == nil {
 			return &falcon.ApiConfig{}, internalErrors.ErrNilFalconAPIConfiguration
 		}
-		return fa.ApiConfig(), nil
+		return &falcon.ApiConfig{}, internalErrors.ErrFalconSecretNotEnabled
+	}
+	if err := falconSecret.CheckNamespace(installNamespace); err != nil {
+		return &falcon.ApiConfig{}, err
 	}
 
 	falconApiSecret := &corev1.Secret{}
-	falconSecretNamespacedName := types.NamespacedName{
-		Name:      falconSecret.SecretName,
-		Namespace: falconSecret.Namespace,
-	}
-
-	err := k8sReader.Get(ctx, falconSecretNamespacedName, falconApiSecret)
+	err := k8sReader.Get(ctx, types.NamespacedName{Name: falconSecret.SecretName, Namespace: installNamespace}, falconApiSecret)
 	if err != nil {
 		return &falcon.ApiConfig{}, err
 	}
@@ -154,12 +144,28 @@ func (fa *FalconAPI) ApiConfigWithSecret(
 	}, nil
 }
 
+// ApiConfig returns the gofalcon library config for clientId and clientSecret, which the caller read from the
+// falconSecret Secret. The region and host override come from the resource.
+func (fa *FalconAPI) ApiConfig(clientId, clientSecret string) *falcon.ApiConfig {
+	cfg := &falcon.ApiConfig{
+		ClientId:          clientId,
+		ClientSecret:      clientSecret,
+		UserAgentOverride: fmt.Sprintf("falcon-operator/%s", version.Version),
+	}
+	if fa != nil {
+		cfg.Cloud = falcon.Cloud(fa.CloudRegion)
+		cfg.HostOverride = fa.HostOverride
+	}
+	return cfg
+}
+
 func (fa *FalconAPI) FalconCloudWithSecret(
 	ctx context.Context,
 	k8sReader client.Reader,
 	falconSecret FalconSecret,
+	installNamespace string,
 ) (falcon.CloudType, error) {
-	falconApiConfig, err := fa.ApiConfigWithSecret(ctx, k8sReader, falconSecret)
+	falconApiConfig, err := fa.ApiConfigWithSecret(ctx, k8sReader, falconSecret, installNamespace)
 	if err != nil {
 		return falconApiConfig.Cloud, err
 	}

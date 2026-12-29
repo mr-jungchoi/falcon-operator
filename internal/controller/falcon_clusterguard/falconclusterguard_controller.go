@@ -16,6 +16,7 @@ import (
 	"github.com/crowdstrike/falcon-operator/internal/controller/components/image_analyzer"
 	"github.com/crowdstrike/falcon-operator/internal/controller/components/node_sensor"
 	"github.com/crowdstrike/falcon-operator/internal/controller/predicates"
+	"github.com/crowdstrike/falcon-operator/internal/controller/secretwatch"
 	"github.com/crowdstrike/falcon-operator/pkg/common"
 	"github.com/crowdstrike/falcon-operator/version"
 	"github.com/go-logr/logr"
@@ -27,10 +28,12 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -60,7 +63,11 @@ type FalconClusterGuardReconciler struct {
 	RuntimeScheme        *runtime.Scheme
 	OpenShift            bool
 	CertManagerInstalled bool
-	log                  logr.Logger
+	Recorder             events.EventRecorder
+	// SecretCache is a metadata-only cache of every Secret. When set, the controller reconciles a resource when the
+	// Secret named by its falconSecret is written.
+	SecretCache cache.Cache
+	log         logr.Logger
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -88,6 +95,9 @@ func (r *FalconClusterGuardReconciler) SetupWithManager(mgr ctrl.Manager) error 
 		Owns(&falconv1alpha1.InstallGuardOwner{}, builder.WithPredicates(labelPredicate))
 	// An Owns watch on a kind whose CRD is missing fails manager start, so these are added only when cert-manager
 	// was found at startup.
+	if r.SecretCache != nil {
+		b = b.WatchesRawSource(secretwatch.Source(r.SecretCache, secretwatch.ClusterGuards(mgr.GetClient())))
+	}
 	if r.CertManagerInstalled {
 		b = b.Owns(&certv1.Certificate{}, builder.WithPredicates(labelPredicate)).
 			Owns(&certv1.Issuer{}, builder.WithPredicates(labelPredicate))
@@ -115,6 +125,7 @@ func (r *FalconClusterGuardReconciler) GetLog() logr.Logger {
 	return r.log
 }
 
+//+kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 //+kubebuilder:rbac:groups=falcon.crowdstrike.com,resources=falconclusterguards,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=falcon.crowdstrike.com,resources=falconclusterguards/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=falcon.crowdstrike.com,resources=falconclusterguards/finalizers,verbs=update
@@ -210,29 +221,35 @@ func (r *FalconClusterGuardReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{RequeueAfter: legacyConflictRequeue}, nil
 	}
 
-	// Inject sensitive values from a k8s Secret before any reconciliation that uses them
-	if falconClusterGuard.Spec.FalconSecret.Enabled {
-		if err := r.injectFalconSecretData(ctx, falconClusterGuard); err != nil {
-			r.log.Error(err, "Failed to inject FalconSecret data")
-			return ctrl.Result{}, err
-		}
+	// The falconSecret Secret is the only source of credentials. It lives in installNamespace, which the user creates
+	// before the resource, and is read into a local value: nothing is written to the resource. A missing Secret or
+	// key is reported on the resource and the Secret watch reconciles again when it changes, so no workload is created
+	// or rolled until the pods can start.
+	secretData, stop, err := commonctrl.ResolveFalconSecret(ctx, r.Client, r.Reader, r.log, r.Recorder, falconClusterGuard,
+		&falconClusterGuard.Status.Conditions, falconClusterGuard.Spec.FalconSecret, falconClusterGuard.Spec.InstallNamespace,
+		func(d *commonctrl.FalconSecretData) bool { return needsAPI(&falconClusterGuard.Spec, d) })
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if stop {
+		return ctrl.Result{}, nil
 	}
 
-	apiConfig := falconAPIConfig(falconClusterGuard)
-	cid, err := resolveCID(ctx, falconClusterGuard, apiConfig)
+	apiCfg := apiConfig(falconClusterGuard.Spec.FalconAPI, secretData)
+	cid, err := resolveCID(ctx, &falconClusterGuard.Spec, secretData, apiCfg)
 	if err != nil {
 		r.log.Error(err, "Failed to resolve Falcon CID")
 		return ctrl.Result{}, err
 	}
 
 	crowdStrikeRegistry := falconClusterGuard.Spec.Registry.Type == falconv1alpha1.RegistryTypeFalconClusterGuardCrowdStrike
-	if crowdStrikeRegistry && apiConfig == nil {
-		return ctrl.Result{}, errors.New("registry.type crowdstrike requires Falcon API credentials: set falcon_api.client_id and falcon_api.client_secret, or falconSecret")
+	if crowdStrikeRegistry && apiCfg == nil {
+		return ctrl.Result{}, errors.New("registry.type crowdstrike requires Falcon API credentials: enable falconSecret with a Secret in installNamespace that has falcon-client-id and falcon-client-secret")
 	}
 
 	imgCfg := image.Config{
 		Image:               falconClusterGuard.Spec.Image,
-		APIConfig:           apiConfig,
+		APIConfig:           apiCfg,
 		Version:             falconClusterGuard.Spec.Version,
 		RelatedImageEnvVar:  "RELATED_IMAGE_CLUSTER_GUARD",
 		BuildStage:          string(falconClusterGuard.Spec.Internal.GetBuildStage()),
@@ -296,7 +313,7 @@ func (r *FalconClusterGuardReconciler) Reconcile(ctx context.Context, req ctrl.R
 
 	imagePullSecrets := falconClusterGuard.Spec.ImagePullSecrets
 	if crowdStrikeRegistry {
-		if err := r.reconcileImagePullSecret(ctx, req, falconClusterGuard, apiConfig); err != nil {
+		if err := r.reconcileImagePullSecret(ctx, req, falconClusterGuard, apiCfg); err != nil {
 			return ctrl.Result{}, err
 		}
 		csSecret := corev1.LocalObjectReference{Name: common.FalconPullSecretName}
@@ -316,7 +333,8 @@ func (r *FalconClusterGuardReconciler) Reconcile(ctx context.Context, req ctrl.R
 		ImagePullSecrets:     imagePullSecrets,
 		Cid:                  cid,
 		ClusterName:          falconClusterGuard.GetClusterName(),
-		Falcon:               falconClusterGuard.Spec.Falcon,
+		Falcon:               sensorConfig(falconClusterGuard.Spec.Falcon, secretData),
+		FalconSecret:         secretData,
 		OpenShift:            r.OpenShift,
 		CertManager:          falconClusterGuard.Spec.CertManager,
 		CertManagerInstalled: r.CertManagerInstalled,
@@ -326,8 +344,7 @@ func (r *FalconClusterGuardReconciler) Reconcile(ctx context.Context, req ctrl.R
 	nodeSensorEnabled := falconClusterGuard.Spec.NodeSensor.IsEnabled()
 	imageAnalyzerEnabled := falconClusterGuard.Spec.ImageAnalyzer.IsEnabled()
 
-	// Build every component config before any of them runs: status updates re-fetch the CR into
-	// falconClusterGuard, which drops data injected from the FalconSecret.
+	// Build every component config before any of them runs.
 	controllerBase, nodeBase := base, base
 	controllerBase.Falcon = falconClusterGuard.Spec.ClusterGuardControllerConfig.Falcon.ApplyTo(base.Falcon)
 	nodeBase.Falcon = falconClusterGuard.Spec.NodeSensor.Falcon.ApplyTo(base.Falcon)

@@ -11,6 +11,7 @@ import (
 	falconv1alpha1 "github.com/crowdstrike/falcon-operator/api/falcon/v1alpha1"
 	"github.com/crowdstrike/falcon-operator/internal/controller/assets"
 	k8sutils "github.com/crowdstrike/falcon-operator/internal/controller/common"
+	"github.com/crowdstrike/falcon-operator/internal/controller/secretwatch"
 	"github.com/crowdstrike/falcon-operator/pkg/aws"
 	"github.com/crowdstrike/falcon-operator/pkg/common"
 	"github.com/crowdstrike/falcon-operator/pkg/registry/pulltoken"
@@ -29,8 +30,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -38,14 +41,19 @@ import (
 // FalconImageAnalyzerReconciler reconciles a FalconImageAnalyzer object
 type FalconImageAnalyzerReconciler struct {
 	client.Client
-	Reader    client.Reader
-	Scheme    *runtime.Scheme
-	OpenShift bool
+	Reader   client.Reader
+	Scheme   *runtime.Scheme
+	Recorder events.EventRecorder
+	// SecretCache is a metadata-only cache of every Secret. When set, the controller reconciles a resource when the
+	// Secret named by its falconSecret is written.
+	SecretCache cache.Cache
+	OpenShift   bool
+	unsupported k8sutils.UnsupportedFieldsReporter
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *FalconImageAnalyzerReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&falconv1alpha1.FalconImageAnalyzer{}).
 		Owns(&corev1.Namespace{}).
 		Owns(&corev1.ConfigMap{}).
@@ -53,8 +61,11 @@ func (r *FalconImageAnalyzerReconciler) SetupWithManager(mgr ctrl.Manager) error
 		Owns(&corev1.Service{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.ServiceAccount{}).
-		Owns(&rbacv1.ClusterRoleBinding{}).
-		Complete(r)
+		Owns(&rbacv1.ClusterRoleBinding{})
+	if r.SecretCache != nil {
+		b = b.WatchesRawSource(secretwatch.Source(r.SecretCache, secretwatch.ImageAnalyzers(mgr.GetClient())))
+	}
+	return b.Complete(r)
 }
 
 func (r *FalconImageAnalyzerReconciler) GetK8sClient() client.Client {
@@ -65,6 +76,7 @@ func (r *FalconImageAnalyzerReconciler) GetK8sReader() client.Reader {
 	return r.Reader
 }
 
+//+kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 //+kubebuilder:rbac:groups=falcon.crowdstrike.com,resources=falconimageanalyzers,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=falcon.crowdstrike.com,resources=falconimageanalyzers/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=falcon.crowdstrike.com,resources=falconimageanalyzers/finalizers,verbs=update
@@ -106,6 +118,13 @@ func (r *FalconImageAnalyzerReconciler) Reconcile(ctx context.Context, req ctrl.
 		}
 
 		log.Error(err, "Failed to get FalconImageAnalyzer resource")
+		return ctrl.Result{}, err
+	}
+
+	// Before the falconSecret Secret is read and before any workload is touched. A resource that is being deleted, or
+	// owned by a FalconDeployment, is not stopped here.
+	if err := r.unsupported.Check(ctx, r.Client, log, r.Recorder, falconImageAnalyzer, &falconImageAnalyzer.Status.Conditions,
+		k8sutils.InlineSecretFields(falconImageAnalyzer.Spec.FalconAPI, nil)); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -163,6 +182,20 @@ func (r *FalconImageAnalyzerReconciler) Reconcile(ctx context.Context, req ctrl.
 			return ctrl.Result{}, err
 		}
 
+	}
+
+	// The Image Analyzer always needs the Falcon API client: its pod reads it from the Secret. The Secret lives in
+	// installNamespace, which the user creates before the resource. It is read before anything is created or changed,
+	// so a missing Secret never leaves a Deployment whose pod cannot start. The values stay in secretData for this
+	// reconcile and are never written to the resource.
+	secretData, stop, err := k8sutils.ResolveFalconSecret(ctx, r.Client, r.Reader, log, r.Recorder, falconImageAnalyzer,
+		&falconImageAnalyzer.Status.Conditions, falconImageAnalyzer.Spec.FalconSecret, falconImageAnalyzer.Spec.InstallNamespace,
+		func(*k8sutils.FalconSecretData) bool { return true })
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if stop {
+		return ctrl.Result{}, nil
 	}
 
 	if err := r.reconcileNamespace(ctx, req, log, falconImageAnalyzer); err != nil {
@@ -226,13 +259,12 @@ func (r *FalconImageAnalyzerReconciler) Reconcile(ctx context.Context, req ctrl.
 		return ctrl.Result{}, err
 	}
 
-	if falconImageAnalyzer.Spec.FalconSecret.Enabled {
-		if err = r.injectFalconSecretData(ctx, falconImageAnalyzer, log); err != nil {
-			return ctrl.Result{}, err
-		}
+	cid, err := r.resolveCID(ctx, falconImageAnalyzer, secretData)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
-	configUpdated, err := r.reconcileConfigMap(ctx, req, log, falconImageAnalyzer)
+	configUpdated, err := r.reconcileConfigMap(ctx, req, log, falconImageAnalyzer, cid)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -246,7 +278,7 @@ func (r *FalconImageAnalyzerReconciler) Reconcile(ctx context.Context, req ctrl.
 		return ctrl.Result{}, err
 	}
 
-	err = r.reconcileImageAnalyzerDeployment(ctx, req, log, falconImageAnalyzer)
+	err = r.reconcileImageAnalyzerDeployment(ctx, req, log, falconImageAnalyzer, secretData)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -273,7 +305,7 @@ func (r *FalconImageAnalyzerReconciler) Reconcile(ctx context.Context, req ctrl.
 	return ctrl.Result{}, nil
 }
 
-func (r *FalconImageAnalyzerReconciler) reconcileImageAnalyzerDeployment(ctx context.Context, req ctrl.Request, log logr.Logger, falconImageAnalyzer *falconv1alpha1.FalconImageAnalyzer) error {
+func (r *FalconImageAnalyzerReconciler) reconcileImageAnalyzerDeployment(ctx context.Context, req ctrl.Request, log logr.Logger, falconImageAnalyzer *falconv1alpha1.FalconImageAnalyzer, secretData *k8sutils.FalconSecretData) error {
 	imageUri, err := r.imageUri(ctx, falconImageAnalyzer)
 	if err != nil {
 		return fmt.Errorf("unable to determine falcon container image URI: %v", err)
@@ -281,6 +313,7 @@ func (r *FalconImageAnalyzerReconciler) reconcileImageAnalyzerDeployment(ctx con
 
 	existingDeployment := &appsv1.Deployment{}
 	dep := assets.ImageAnalyzerDeployment(falconImageAnalyzer.Name, falconImageAnalyzer.Spec.InstallNamespace, common.FalconImageAnalyzer, imageUri, falconImageAnalyzer)
+	k8sutils.ApplyFalconSecret(&dep.Spec.Template, secretData, k8sutils.SecretEnvImageAnalyzerAPI)
 	updated := false
 
 	if len(proxy.ReadProxyVarsFromEnv()) > 0 {
@@ -398,6 +431,13 @@ func (r *FalconImageAnalyzerReconciler) reconcileImageAnalyzerDeployment(ctx con
 			"old", existingDeployment.Spec.Template.Spec.Tolerations,
 			"new", mergedTolerations)
 		existingDeployment.Spec.Template.Spec.Tolerations = mergedTolerations
+		updated = true
+	}
+
+	// The credential variables and the Secret version are compared, so a Deployment an older operator created, which
+	// read them from the ConfigMap, is updated in place and its pods roll.
+	if k8sutils.SyncFalconSecret(&existingDeployment.Spec.Template, &dep.Spec.Template, []string{"AGENT_CLIENT_ID", "AGENT_CLIENT_SECRET"}) {
+		log.V(1).Info("Updating FalconImageAnalyzer Deployment: falconSecret references changed")
 		updated = true
 	}
 
@@ -523,21 +563,12 @@ func (r *FalconImageAnalyzerReconciler) imageAnalyzerDeploymentUpdate(ctx contex
 	}
 
 	log.Info("Rolling FalconImageAnalyzer Deployment due to non-deployment configuration change")
+	existingDeployment.SetGroupVersionKind(appsv1.SchemeGroupVersion.WithKind("Deployment"))
 	if err := k8sutils.Update(r.Client, ctx, req, log, falconImageAnalyzer, &falconImageAnalyzer.Status, existingDeployment); err != nil {
 		return err
 	}
 
 	return nil
-}
-
-func (r *FalconImageAnalyzerReconciler) injectFalconSecretData(
-	ctx context.Context,
-	falconImageAnalyzer *falconv1alpha1.FalconImageAnalyzer,
-	logger logr.Logger,
-) error {
-	logger.Info("injecting Falcon secret data into Spec.Falcon and Spec.FalconAPI - sensitive manifest values will be overwritten with values in k8s secret")
-
-	return k8sutils.InjectFalconSecretData(ctx, r, falconImageAnalyzer)
 }
 
 func (r *FalconImageAnalyzerReconciler) reconcileIARAgentService(ctx context.Context, req ctrl.Request, log logr.Logger, falconImageAnalyzer *falconv1alpha1.FalconImageAnalyzer) error {

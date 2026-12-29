@@ -7,6 +7,7 @@ import (
 
 	falconv1alpha1 "github.com/crowdstrike/falcon-operator/api/falcon/v1alpha1"
 	"github.com/crowdstrike/falcon-operator/internal/controller/assets"
+	k8sutils "github.com/crowdstrike/falcon-operator/internal/controller/common"
 	"github.com/go-logr/logr"
 	"github.com/operator-framework/operator-lib/proxy"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -64,7 +65,7 @@ func (r *FalconContainerReconciler) reconcileInjectorTLSSecret(ctx context.Conte
 
 }
 
-func (r *FalconContainerReconciler) reconcileDeployment(ctx context.Context, log logr.Logger, falconContainer *falconv1alpha1.FalconContainer) (*appsv1.Deployment, error) {
+func (r *FalconContainerReconciler) reconcileDeployment(ctx context.Context, log logr.Logger, falconContainer *falconv1alpha1.FalconContainer, secretData *k8sutils.FalconSecretData) (*appsv1.Deployment, error) {
 	update := false
 
 	imageUri, err := r.imageUri(ctx, falconContainer)
@@ -73,6 +74,7 @@ func (r *FalconContainerReconciler) reconcileDeployment(ctx context.Context, log
 	}
 
 	deployment := assets.SideCarDeployment(injectorName, falconContainer.Spec.InstallNamespace, common.FalconSidecarSensor, imageUri, falconContainer)
+	k8sutils.ApplyFalconSecret(&deployment.Spec.Template, secretData, k8sutils.SecretEnvProvisioningToken)
 
 	if !r.OpenShift {
 		var runAsUser int64 = 1234
@@ -164,6 +166,13 @@ func (r *FalconContainerReconciler) reconcileDeployment(ctx context.Context, log
 
 	if !reflect.DeepEqual(deployment.Spec.Template.Spec.Affinity.NodeAffinity, existingDeployment.Spec.Template.Spec.Affinity.NodeAffinity) {
 		existingDeployment.Spec.Template.Spec.Affinity.NodeAffinity = deployment.Spec.Template.Spec.Affinity.NodeAffinity
+		update = true
+	}
+
+	// The token reference and the Secret version are compared, so an injector an older operator created, which read
+	// the token from the ConfigMap, is updated in place and its pods roll. The injector keeps the other env as is.
+	if k8sutils.SyncFalconSecret(&existingDeployment.Spec.Template, &deployment.Spec.Template, []string{common.ProvisioningTokenEnv}) {
+		log.V(1).Info("Updating FalconContainer injector Deployment: falconSecret references changed")
 		update = true
 	}
 

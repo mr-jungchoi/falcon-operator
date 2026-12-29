@@ -18,6 +18,7 @@ const (
 
 // FalconContainerSpec defines the desired state of FalconContainer
 // +k8s:openapi-gen=true
+// +kubebuilder:validation:XValidation:rule="!has(self.falconSecret) || !has(self.falconSecret.enabled) || !self.falconSecret.enabled || !has(self.falconSecret.__namespace__) || size(self.falconSecret.__namespace__) == 0 || (has(self.installNamespace) && self.falconSecret.__namespace__ == self.installNamespace)",message="falconSecret.namespace must equal installNamespace: the Secret is read from installNamespace, so create it there and remove falconSecret.namespace"
 type FalconContainerSpec struct {
 	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
@@ -37,12 +38,12 @@ type FalconContainerSpec struct {
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="Falcon Platform API Configuration",order=2
 	FalconAPI *FalconAPI `json:"falcon_api,omitempty"`
 
-	// FalconSecret config is used to inject k8s secrets with sensitive data for the FalconSensor and the FalconAPI.
-	// The following Falcon values are supported by k8s secret injection:
-	//   falcon-cid
-	//   falcon-provisioning-token
+	// FalconSecret names a Secret that you create in installNamespace. The operator and the pods read the Falcon
+	// credentials from it; the operator never copies them. The following keys are read from the Secret:
 	//   falcon-client-id
 	//   falcon-client-secret
+	//   falcon-cid
+	//   falcon-provisioning-token
 	// +kubebuilder:default={"enabled": false}
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="Falcon Platform Secrets Configuration",order=5
 	FalconSecret FalconSecret `json:"falconSecret,omitempty"`
@@ -154,8 +155,10 @@ type FalconContainerInjectorTLS struct {
 
 // AITapSpec defines the AI Detection and Response configuration
 // +k8s:openapi-gen=true
+// +kubebuilder:validation:XValidation:rule="!has(self.aidrCollectorApiToken) || size(self.aidrCollectorApiToken) == 0 || (oldSelf.hasValue() && has(oldSelf.value().aidrCollectorApiToken) && oldSelf.value().aidrCollectorApiToken == self.aidrCollectorApiToken)",optionalOldSelf=true,fieldPath=".aidrCollectorApiToken",message="aidrCollectorApiToken is no longer supported; create the AI-DR Secret yourself and set useExistingSecret with aidrSecretName instead"
 type AITapSpec struct {
-	// AI-DR Collector API token for the Application Collector
+	// AI-DR Collector API token for the Application Collector.
+	// No longer supported; create the AI-DR Secret yourself and set useExistingSecret with aidrSecretName instead.
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="AI-DR Collector API Token",order=1
 	AidrCollectorApiToken string `json:"aidrCollectorApiToken,omitempty"`
 
@@ -176,9 +179,9 @@ type AITapSpec struct {
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="Custom AITap AI-DR Secret Name",order=5
 	AidrSecretName string `json:"aidrSecretName,omitempty"`
 
-	// Use an existing AI-DR secret instead of having the operator create and manage it.
-	// When true, the operator assumes a secret with the configured name already exists in target
-	// namespaces and will not create or manage secrets.
+	// Read the AI-DR token from a Secret that you create in each target namespace, with the key
+	// ".collector-aidr-token". The operator does not create, copy, or manage the Secret. Set aidrSecretName to
+	// the name of your Secret.
 	// +kubebuilder:default=false
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="Use Existing Secret",order=6,xDescriptors="urn:alm:descriptor:com.tectonic.ui:booleanSwitch"
 	UseExistingSecret bool `json:"useExistingSecret,omitempty"`
@@ -201,8 +204,8 @@ func (a AITapSpec) Validate() error {
 		if a.AidrCollectorBaseApiUrl == "" {
 			return fmt.Errorf("AITap: 'aidrCollectorBaseApiUrl' is required when 'namespaces' or 'allNamespaces' is set")
 		}
-		if !a.UseExistingSecret && a.AidrCollectorApiToken == "" {
-			return fmt.Errorf("AITap: 'aidrCollectorApiToken' is required when 'namespaces' or 'allNamespaces' is set and 'useExistingSecret' is false")
+		if !a.UseExistingSecret {
+			return fmt.Errorf("AITap: 'useExistingSecret' with 'aidrSecretName' is required when 'namespaces' or 'allNamespaces' is set")
 		}
 	}
 	if a.AidrCollectorBaseApiUrl != "" {

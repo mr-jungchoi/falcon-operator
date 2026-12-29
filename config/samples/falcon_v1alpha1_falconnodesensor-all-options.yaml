@@ -1,3 +1,14 @@
+# BEFORE applying this resource, create the namespace and a Secret that holds your Falcon API client. The operator
+# and the pods read the Secret directly, and the operator never copies it. Replace the values:
+#
+#   kubectl create namespace falcon-system
+#   kubectl create secret generic falcon-credentials -n falcon-system \
+#     --from-literal=falcon-client-id=<YOUR_CLIENT_ID> \
+#     --from-literal=falcon-client-secret=<YOUR_CLIENT_SECRET>
+#
+# Optional keys in the same Secret: falcon-cid and falcon-provisioning-token.
+# A namespace you create yourself, and your Secret in it, stay when this resource is deleted.
+#
 # Falcon Node Sensor Installation.
 #
 # Example using all/many available options
@@ -15,9 +26,10 @@ metadata:
     crowdstrike.com/provider: crowdstrike
   name: falcon-node-sensor
 spec:
+  falconSecret:
+    enabled: true
+    secretName: falcon-credentials
   falcon_api:
-    client_id: PLEASE_FILL_IN
-    client_secret: PLEASE_FILL_IN
     cloud_region: autodiscover
     # (optional, default is derived from the API Key pair)
     cid: 00001111222233334444555566667777-12
@@ -48,7 +60,6 @@ spec:
     app: 8080
     billing: metered
     # Use to not need falcon_api section above
-    provisioning_token: 00001111
     cid: 00001111222233334444555566667777-12
     tags:
       - daemonset

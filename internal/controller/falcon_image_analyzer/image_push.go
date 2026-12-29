@@ -136,9 +136,9 @@ func (r *FalconImageAnalyzerReconciler) registryUri(ctx context.Context, falconI
 		return fmt.Sprintf("%s.azurecr.io/falcon-imageanalyzer", *falconImageAnalyzer.Spec.Registry.AcrName), nil
 	case falconv1alpha1.RegistryTypeCrowdStrike:
 		if !falconImageAnalyzer.Spec.FalconAPI.IsConfigured(falconImageAnalyzer.GetFalconSecretSpec()) {
-			return "", fmt.Errorf("falcon_api or falconSecret must be configured when using CrowdStrike registry")
+			return "", fmt.Errorf("falconSecret must be enabled with a Secret in installNamespace when using the CrowdStrike registry")
 		}
-		cloud, err := falconImageAnalyzer.Spec.FalconAPI.FalconCloudWithSecret(ctx, r.Reader, falconImageAnalyzer.Spec.FalconSecret)
+		cloud, err := falconImageAnalyzer.Spec.FalconAPI.FalconCloudWithSecret(ctx, r.Reader, falconImageAnalyzer.Spec.FalconSecret, falconImageAnalyzer.Spec.InstallNamespace)
 		if err != nil {
 			return "", err
 		}
@@ -173,7 +173,7 @@ func (r *FalconImageAnalyzerReconciler) imageUri(ctx context.Context, falconImag
 
 	if falconImageAnalyzer.Spec.Registry.Type == falconv1alpha1.RegistryTypeCrowdStrike {
 		if !falcon_registry.IsMinimumUnifiedSensorVersion(imageTag, falcon.ImageSensor) {
-			cloud, err := falconImageAnalyzer.Spec.FalconAPI.FalconCloudWithSecret(ctx, r.Reader, falconImageAnalyzer.Spec.FalconSecret)
+			cloud, err := falconImageAnalyzer.Spec.FalconAPI.FalconCloudWithSecret(ctx, r.Reader, falconImageAnalyzer.Spec.FalconSecret, falconImageAnalyzer.Spec.InstallNamespace)
 			if err != nil {
 				return "", err
 			}
@@ -254,7 +254,7 @@ func (r *FalconImageAnalyzerReconciler) falconApiConfig(
 	ctx context.Context,
 	falconImageAnalyzer *falconv1alpha1.FalconImageAnalyzer,
 ) (*falcon.ApiConfig, error) {
-	cfg, err := falconImageAnalyzer.Spec.FalconAPI.ApiConfigWithSecret(ctx, r.Reader, falconImageAnalyzer.Spec.FalconSecret)
+	cfg, err := falconImageAnalyzer.Spec.FalconAPI.ApiConfigWithSecret(ctx, r.Reader, falconImageAnalyzer.Spec.FalconSecret, falconImageAnalyzer.Spec.InstallNamespace)
 	cfg.Context = ctx
 	return cfg, err
 }
