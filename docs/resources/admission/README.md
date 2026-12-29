@@ -49,7 +49,10 @@ spec:
 ```
 
 > [!NOTE]
-> Setting `falcon_api.client_id`, `falcon_api.client_secret`, and `falcon.provisioning_token` directly in the resource will be deprecated in the next release. Use [`falconSecret`](#falcon-secret-settings) instead.
+> Setting `falcon_api.client_id`, `falcon_api.client_secret`, and `falcon.provisioning_token` directly in the resource is no longer supported in this release. Use [`falconSecret`](#falcon-secret-settings) instead.
+
+> [!IMPORTANT]
+> **Upgrade note:** The API rejects new or changed values for `falcon_api.client_id`, `falcon_api.client_secret`, and `falcon.provisioning_token`, and removing them is always allowed. Resources that still set these fields stop reconciling after the upgrade, and the `Failed` condition and a `DeprecatedFieldSet` event name the fields to remove. Remove the fields and configure [`falconSecret`](#falcon-secret-settings) to resume reconciliation. Sensors that are already running are not affected. The operator requires Kubernetes 1.33 or later.
 
 ### FalconAdmission Reference Manual
 
@@ -71,8 +74,8 @@ spec:
 #### Falcon API Settings
 | Spec                     | Description                                                                                                                                                                                                                          |
 |:-------------------------|:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| falcon_api.client_id     | (optional) CrowdStrike API Client ID. Will be deprecated in the next release; use [`falconSecret`](#falcon-secret-settings). |
-| falcon_api.client_secret | (optional) CrowdStrike API Client Secret. Will be deprecated in the next release; use [`falconSecret`](#falcon-secret-settings). |
+| falcon_api.client_id     | (optional) CrowdStrike API Client ID. No longer supported in this release; use [`falconSecret`](#falcon-secret-settings). |
+| falcon_api.client_secret | (optional) CrowdStrike API Client Secret. No longer supported in this release; use [`falconSecret`](#falcon-secret-settings). |
 | falcon_api.cloud_region  | (optional) CrowdStrike cloud region (allowed values: autodiscover, us-1, us-2, us-3, eu-1, us-gov-1, us-gov-2);<br> Falcon API credentials or [Falcon Secret with credentials](#falcon-secret-settings) are required if `cloud_region: autodiscover`;<br> `autodiscover` cannot be used for us-gov-1 or us-gov-2 |
 | falcon_api.cid           | (optional) CrowdStrike Falcon CID API override; Required for us-gov-2                                                                                                                                                                                        |
 
@@ -142,7 +145,7 @@ However, `configMapWatcherEnabled` cannot be enabled if both `watcherEnabled` an
 | falcon.aph                | (optional) Configure the host Falcon Sensor should leverage for proxying                                                                                                                           |
 | falcon.app                | (optional) Configure the port Falcon Sensor should leverage for proxying                                                                                                                           |
 | falcon.billing            | (optional) Configure Pay-as-You-Go (metered) billing rather than default billing                                                                                                                   |
-| falcon.provisioning_token | (optional) Configure a Provisioning Token for CIDs with restricted AID provisioning enabled. Will be deprecated in the next release; use [`falconSecret`](#falcon-secret-settings). |
+| falcon.provisioning_token | (optional) Configure a Provisioning Token for CIDs with restricted AID provisioning enabled. No longer supported in this release; use [`falconSecret`](#falcon-secret-settings). |
 | falcon.tags               | (optional) Configure Falcon Sensor Grouping Tags; comma-delimited                                                                                                                                  |
 | falcon.trace              | (optional) Configure Falcon Sensor Trace Logging Level (none, err, warn, info, debug)                                                                                                              |
 
@@ -255,7 +258,7 @@ The operator chooses the FalconAdmission image in the following order:
 3. **Operator bundled image**: if no Falcon API credentials are configured, the operator uses the image referenced by the `RELATED_IMAGE_ADMISSION_CONTROLLER` environment variable. Only the OpenShift certified operator installed through OLM sets this variable.
 4. If none of the above apply, the operator reports an error and does not deploy FalconAdmission.
 
-Falcon API credentials are considered configured when both `falcon_api.client_id` and `falcon_api.client_secret` are set, or when `falconSecret.enabled` is `true`. Setting only one of `client_id` or `client_secret` does not count as configured.
+Falcon API credentials are considered configured when `falconSecret.enabled` is `true`. Setting `falcon_api.client_id` or `falcon_api.client_secret` directly in the resource is no longer supported.
 
 > [!NOTE]
 > When Falcon API credentials are configured, the operator bundled image is never used, even if the CrowdStrike API lookup fails. In disconnected or `oc mirror` environments where the operator cannot pull the image returned by the CrowdStrike API, set `image` to your mirrored image.

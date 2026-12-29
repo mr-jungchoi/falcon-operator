@@ -9,6 +9,7 @@ This document will guide you through the installation of the Falcon Operator and
 ## Prerequisites
 
 > [!IMPORTANT]
+> - Kubernetes 1.33 or later
 > - The correct CrowdStrike Cloud (not Endpoint) subscription
 > - CrowdStrike API Key Pair (*if installing the CrowdStrike Sensor via the CrowdStrike API*)
 >
